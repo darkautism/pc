@@ -7,10 +7,63 @@ use std::{
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
-use tokio::{io::AsyncWriteExt, process::Command};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+};
 
 const EXEC_ARG: &str = "__pc-sandbox-exec";
 const SPEC_ENV: &str = "PC_SANDBOX_SPEC";
+
+pub(crate) const PROTECTED_HOME_RELATIVES: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".config/gh",
+    ".config/gcloud",
+    ".config/pc",
+    ".git-credentials",
+    ".netrc",
+    ".npmrc",
+    ".docker/config.json",
+    ".kube/config",
+];
+
+const PROTECTED_HOST_SECRETS: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".config/gh",
+    ".config/gcloud",
+    ".git-credentials",
+    ".netrc",
+    ".npmrc",
+    ".docker/config.json",
+    ".kube/config",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SandboxLayout {
+    temp_dir: PathBuf,
+    home_dir: PathBuf,
+    tasks_dir: PathBuf,
+    namespace_root_base: PathBuf,
+}
+
+impl SandboxLayout {
+    fn from_pc_home(pc_home: &Path) -> Self {
+        let temp_dir = pc_home.join("tmp");
+        let home_dir = temp_dir.join("home");
+        let tasks_dir = pc_home.join("tasks");
+        let namespace_root_base = pc_home.join("sandbox-roots");
+        Self {
+            temp_dir,
+            home_dir,
+            tasks_dir,
+            namespace_root_base,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SandboxSpec {
@@ -36,27 +89,63 @@ pub struct SafeSandbox {
 impl SafeSandbox {
     pub async fn start(
         workspace: &Path,
-        temp_root: &Path,
+        pc_home: &Path,
         network: bool,
         protect_secrets: bool,
     ) -> anyhow::Result<Self> {
         let workspace = canonical_dir(workspace).context("canonicalize pc workspace")?;
-        tokio::fs::create_dir_all(temp_root).await?;
-        let temp_dir = canonical_dir(temp_root).context("canonicalize pc sandbox temp")?;
-        let home_dir = temp_dir.join("home");
-        let namespace_root_base = temp_dir.join("sandbox-roots");
+        tokio::fs::create_dir_all(pc_home)
+            .await
+            .with_context(|| format!("create pc home {}", pc_home.display()))?;
+        set_private_dir(pc_home).await?;
+        let pc_home = canonical_dir(pc_home).context("canonicalize pc home")?;
 
-        if namespace_root_base.exists() {
-            tokio::fs::remove_dir_all(&namespace_root_base).await?;
+        let host_home = std::env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
+            .map(PathBuf::from)
+            .and_then(|path| std::fs::canonicalize(path).ok());
+        validate_safe_workspace(&workspace, &pc_home, host_home.as_deref(), protect_secrets)?;
+
+        let layout = SandboxLayout::from_pc_home(&pc_home);
+        match tokio::fs::symlink_metadata(&layout.namespace_root_base).await {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    bail!(
+                        "sandbox namespace root base must not be a symlink: {}",
+                        layout.namespace_root_base.display()
+                    );
+                }
+                tokio::fs::remove_dir_all(&layout.namespace_root_base).await?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
-        for dir in [&home_dir, &namespace_root_base] {
+
+        for dir in [
+            &layout.temp_dir,
+            &layout.home_dir,
+            &layout.tasks_dir,
+            &layout.namespace_root_base,
+        ] {
             tokio::fs::create_dir_all(dir).await?;
+            let metadata = tokio::fs::symlink_metadata(dir).await?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                bail!("sandbox directory {} must be a real directory", dir.display());
+            }
             set_private_dir(dir).await?;
         }
+
+        let temp_dir = canonical_dir(&layout.temp_dir).context("canonicalize pc sandbox temp")?;
+        let home_dir = canonical_dir(&layout.home_dir).context("canonicalize pc sandbox home")?;
+        let tasks_dir = canonical_dir(&layout.tasks_dir).context("canonicalize pc sandbox tasks")?;
+        let namespace_root_base = canonical_dir(&layout.namespace_root_base)
+            .context("canonicalize pc sandbox namespace root base")?;
 
         let host_path = std::env::var_os("PATH")
             .unwrap_or_else(|| OsString::from("/usr/local/bin:/usr/bin:/bin"));
         let mut read_only = BTreeSet::new();
+        read_only.insert(tasks_dir);
 
         for path in ["/usr", "/bin", "/sbin", "/lib", "/lib64"] {
             if let Ok(path) = std::fs::canonicalize(path) {
@@ -76,15 +165,14 @@ impl SafeSandbox {
             }
         }
 
-        let host_home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .and_then(|path| std::fs::canonicalize(path).ok());
         for dir in std::env::split_paths(&host_path) {
             if let Ok(dir) = std::fs::canonicalize(dir) {
                 let broad_home = host_home
                     .as_ref()
                     .is_some_and(|home| dir == *home || home.starts_with(&dir));
-                if !broad_home {
+                let overlaps_pc_home =
+                    pc_home == dir || pc_home.starts_with(&dir) || dir.starts_with(&pc_home);
+                if !broad_home && !overlaps_pc_home {
                     read_only.insert(dir);
                 }
             }
@@ -99,25 +187,17 @@ impl SafeSandbox {
             read_only.insert(path.clone());
         }
 
-        if !protect_secrets {
-            if let Some(home) = host_home.as_ref() {
-                for relative in [
-                    ".ssh",
-                    ".aws",
-                    ".config/gh",
-                    ".config/gcloud",
-                    ".git-credentials",
-                    ".netrc",
-                    ".npmrc",
-                    ".docker/config.json",
-                    ".kube/config",
-                ] {
-                    let path = home.join(relative);
-                    if path.exists() {
-                        if let Ok(path) = std::fs::canonicalize(path) {
-                            read_only.insert(path);
-                        }
-                    }
+        if !protect_secrets
+            && let Some(home) = host_home.as_ref()
+        {
+            for relative in PROTECTED_HOST_SECRETS {
+                let path = home.join(relative);
+                if path.exists()
+                    && let Ok(path) = std::fs::canonicalize(path)
+                    && path != pc_home
+                    && !path.starts_with(&pc_home)
+                {
+                    read_only.insert(path);
                 }
             }
         }
@@ -136,6 +216,8 @@ impl SafeSandbox {
         Ok(sandbox)
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn temp_dir(&self) -> &Path {
         &self.temp_dir
     }
@@ -214,23 +296,70 @@ impl SafeSandbox {
         Ok(child)
     }
 
-    pub async fn read_file(&self, raw: &str) -> anyhow::Result<Vec<u8>> {
+    pub async fn read_file(&self, raw: &str, max_bytes: usize) -> anyhow::Result<Vec<u8>> {
         let path = self.visible_path(raw);
-        let output = self
-            .command("/bin/cat")?
-            .arg("--")
+        let limit = max_bytes.saturating_add(1);
+        let mut command = self.command("/bin/sh")?;
+        command
+            .args([
+                "-c",
+                "if [ ! -f \"$1\" ]; then echo 'not a regular file' >&2; exit 1; fi; exec head -c \"$2\" -- \"$1\"",
+                "pc-read",
+            ])
             .arg(&path)
-            .output()
-            .await
+            .arg(limit.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = command
+            .spawn()
             .with_context(|| format!("sandbox read {}", path.display()))?;
-        if !output.status.success() {
+        let stdout = child
+            .stdout
+            .take()
+            .context("sandbox read stdout unavailable")?;
+        let stderr = child
+            .stderr
+            .take()
+            .context("sandbox read stderr unavailable")?;
+
+        let read_stdout = async {
+            let mut buf = Vec::new();
+            stdout.take(limit as u64).read_to_end(&mut buf).await?;
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+        let read_stderr = async {
+            let mut buf = Vec::new();
+            stderr.take(16 * 1024).read_to_end(&mut buf).await?;
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+
+        let (bytes, stderr_bytes) = tokio::try_join!(read_stdout, read_stderr)
+            .with_context(|| format!("sandbox read {}", path.display()))?;
+
+        if bytes.len() > max_bytes {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            bail!(
+                "sandbox read {}: file exceeds {} MiB limit",
+                path.display(),
+                max_bytes / (1024 * 1024)
+            );
+        }
+
+        let status = child
+            .wait()
+            .await
+            .with_context(|| format!("wait for sandbox read {}", path.display()))?;
+        if !status.success() {
             bail!(
                 "sandbox read {}: {}",
                 path.display(),
-                String::from_utf8_lossy(&output.stderr).trim()
+                String::from_utf8_lossy(&stderr_bytes).trim()
             );
         }
-        Ok(output.stdout)
+        Ok(bytes)
     }
 
     pub async fn write_file(&self, raw: &str, content: &[u8]) -> anyhow::Result<()> {
@@ -316,6 +445,8 @@ fn sandbox_exec(mut args: Vec<OsString>) -> anyhow::Result<()> {
     enable_no_new_privs()?;
     apply_policy(&spec)?;
     drop_capabilities()?;
+    #[cfg(target_os = "linux")]
+    apply_resource_limits()?;
 
     #[cfg(unix)]
     {
@@ -699,23 +830,52 @@ fn apply_namespace_fs_policy(spec: &SandboxSpec) -> anyhow::Result<()> {
         }
 
         if read_only {
-            let remounted = unsafe {
+            let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
+            if unsafe { libc::statvfs(destination_c.as_ptr(), &mut vfs) } != 0 {
+                bail!(
+                    "statvfs read-only sandbox path {} failed: {}",
+                    source.display(),
+                    std::io::Error::last_os_error()
+                );
+            }
+            const ST_RELATIME_FLAG: libc::c_ulong = 4096;
+            let f_flag = vfs.f_flag as libc::c_ulong;
+            let mut preserved: libc::c_ulong = 0;
+            if (f_flag & libc::ST_NOSUID) != 0 {
+                preserved |= libc::MS_NOSUID;
+            }
+            if (f_flag & libc::ST_NODEV) != 0 {
+                preserved |= libc::MS_NODEV;
+            }
+            if (f_flag & libc::ST_NOEXEC) != 0 {
+                preserved |= libc::MS_NOEXEC;
+            }
+            if (f_flag & libc::ST_NOATIME) != 0 {
+                preserved |= libc::MS_NOATIME;
+            }
+            if (f_flag & libc::ST_NODIRATIME) != 0 {
+                preserved |= libc::MS_NODIRATIME;
+            }
+            if (f_flag & ST_RELATIME_FLAG) != 0 {
+                preserved |= libc::MS_RELATIME;
+            }
+
+            if unsafe {
                 libc::mount(
                     std::ptr::null(),
                     destination_c.as_ptr(),
                     std::ptr::null(),
-                    (libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY) as libc::c_ulong,
+                    (libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY) as libc::c_ulong
+                        | preserved,
                     std::ptr::null(),
                 )
-            } == 0;
-            if !remounted {
-                let writable = unsafe { libc::access(source_c.as_ptr(), libc::W_OK) } == 0;
-                if writable {
-                    bail!(
-                        "read-only sandbox path is writable by pc: {}",
-                        source.display()
-                    );
-                }
+            } != 0
+            {
+                bail!(
+                    "remount read-only sandbox path {} failed: {}",
+                    source.display(),
+                    std::io::Error::last_os_error()
+                );
             }
         }
         Ok(())
@@ -723,8 +883,47 @@ fn apply_namespace_fs_policy(spec: &SandboxSpec) -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+fn apply_resource_limits() -> anyhow::Result<()> {
+    const MAX_FSIZE_BYTES: libc::rlim_t = 512 * 1024 * 1024;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) } != 0 {
+        bail!(
+            "get RLIMIT_FSIZE failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    let target = if limit.rlim_max == libc::RLIM_INFINITY {
+        MAX_FSIZE_BYTES
+    } else {
+        limit.rlim_max.min(MAX_FSIZE_BYTES)
+    };
+    let cur = if limit.rlim_cur == libc::RLIM_INFINITY {
+        target
+    } else {
+        limit.rlim_cur.min(target)
+    };
+    let updated = libc::rlimit {
+        rlim_cur: cur,
+        rlim_max: target,
+    };
+    if unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &updated) } != 0 {
+        bail!(
+            "set RLIMIT_FSIZE failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn install_seccomp_denylist() -> anyhow::Result<()> {
-    use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, SeccompRule, apply_filter};
+    use seccompiler::{
+        BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+        SeccompRule, apply_filter,
+    };
     use std::convert::TryInto;
 
     let denied = [
@@ -742,34 +941,131 @@ fn install_seccomp_denylist() -> anyhow::Result<()> {
         libc::SYS_tgkill,
         libc::SYS_rt_sigqueueinfo,
         libc::SYS_rt_tgsigqueueinfo,
+        libc::SYS_pidfd_open,
+        libc::SYS_pidfd_getfd,
         libc::SYS_pidfd_send_signal,
+        libc::SYS_io_uring_setup,
+        libc::SYS_io_uring_enter,
+        libc::SYS_io_uring_register,
+        libc::SYS_userfaultfd,
+        libc::SYS_keyctl,
+        libc::SYS_add_key,
+        libc::SYS_request_key,
+        libc::SYS_kcmp,
+        libc::SYS_open_tree,
+        libc::SYS_move_mount,
+        libc::SYS_fsopen,
+        libc::SYS_fsmount,
+        libc::SYS_fspick,
+        libc::SYS_mount_setattr,
         libc::SYS_bpf,
         libc::SYS_perf_event_open,
     ];
     let rules: BTreeSet<_> = denied.into_iter().collect();
-    let rules = rules
+    let mut rules = rules
         .into_iter()
         .map(|syscall| (syscall, vec![]))
         .collect::<std::collections::BTreeMap<i64, Vec<SeccompRule>>>();
-    let filter: BpfProgram = SeccompFilter::new(
+
+    let namespace_clone_flags = [
+        libc::CLONE_NEWNS,
+        libc::CLONE_NEWCGROUP,
+        libc::CLONE_NEWUTS,
+        libc::CLONE_NEWIPC,
+        libc::CLONE_NEWUSER,
+        libc::CLONE_NEWPID,
+        libc::CLONE_NEWNET,
+    ];
+    let mut clone_rules = Vec::with_capacity(namespace_clone_flags.len());
+    for flag in namespace_clone_flags {
+        clone_rules.push(SeccompRule::new(vec![SeccompCondition::new(
+            0,
+            SeccompCmpArgLen::Qword,
+            SeccompCmpOp::MaskedEq(flag as u64),
+            flag as u64,
+        )?])?);
+    }
+    rules.insert(libc::SYS_clone, clone_rules);
+
+    let arch: seccompiler::TargetArch = std::env::consts::ARCH.try_into().map_err(|_| {
+        anyhow::anyhow!(
+            "unsupported seccomp architecture {}",
+            std::env::consts::ARCH
+        )
+    })?;
+    let eperm_filter: BpfProgram = SeccompFilter::new(
         rules,
         SeccompAction::Allow,
         SeccompAction::Errno(libc::EPERM as u32),
-        std::env::consts::ARCH.try_into().map_err(|_| {
-            anyhow::anyhow!(
-                "unsupported seccomp architecture {}",
-                std::env::consts::ARCH
-            )
-        })?,
+        arch,
     )?
     .try_into()?;
-    apply_filter(&filter).context("install seccomp filter")?;
+    apply_filter(&eperm_filter).context("install seccomp filter")?;
+
+    // Deny clone3 with ENOSYS (not EPERM) so glibc falls back cleanly to clone(2).
+    let clone3_rules = std::iter::once((libc::SYS_clone3, vec![])).collect();
+    let clone3_filter: BpfProgram = SeccompFilter::new(
+        clone3_rules,
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::ENOSYS as u32),
+        arch,
+    )?
+    .try_into()?;
+    apply_filter(&clone3_filter).context("install seccomp clone3 filter")?;
     Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
 fn apply_policy(_spec: &SandboxSpec) -> anyhow::Result<()> {
     bail!("pc safe sandbox requires Linux; refusing to run unsandboxed")
+}
+
+fn validate_safe_workspace(
+    workspace: &Path,
+    pc_home: &Path,
+    host_home: Option<&Path>,
+    protect_secrets: bool,
+) -> anyhow::Result<()> {
+    if pc_home == workspace || pc_home.starts_with(workspace) {
+        bail!(
+            "safe mode workspace {} must not contain pc home directory {}",
+            workspace.display(),
+            pc_home.display()
+        );
+    }
+    if !protect_secrets {
+        return Ok(());
+    }
+    let Some(home) = host_home else {
+        return Ok(());
+    };
+    if home == workspace || home.starts_with(workspace) {
+        bail!(
+            "safe mode workspace {} must not be or contain home directory {} when protect_secrets is enabled",
+            workspace.display(),
+            home.display()
+        );
+    }
+    for relative in PROTECTED_HOME_RELATIVES {
+        let raw_secret = home.join(relative);
+        let candidates = [
+            Some(raw_secret.clone()),
+            std::fs::canonicalize(&raw_secret).ok(),
+        ];
+        for secret in candidates.into_iter().flatten() {
+            if secret == workspace
+                || secret.starts_with(workspace)
+                || workspace.starts_with(&secret)
+            {
+                bail!(
+                    "safe mode workspace {} overlaps protected secret path {} when protect_secrets is enabled",
+                    workspace.display(),
+                    secret.display()
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn canonical_dir(path: &Path) -> anyhow::Result<PathBuf> {
@@ -786,4 +1082,39 @@ async fn set_private_dir(path: &Path) -> anyhow::Result<()> {
 #[cfg(not(unix))]
 async fn set_private_dir(_path: &Path) -> anyhow::Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_layout_keeps_tasks_and_namespace_roots_outside_temp_dir() {
+        let pc_home = Path::new("/tmp/pc-home");
+        let layout = SandboxLayout::from_pc_home(pc_home);
+        assert_eq!(layout.temp_dir, pc_home.join("tmp"));
+        assert_eq!(layout.home_dir, layout.temp_dir.join("home"));
+        assert_eq!(layout.tasks_dir, pc_home.join("tasks"));
+        assert_eq!(layout.namespace_root_base, pc_home.join("sandbox-roots"));
+        assert!(!layout.tasks_dir.starts_with(&layout.temp_dir));
+        assert!(!layout.namespace_root_base.starts_with(&layout.temp_dir));
+    }
+
+    #[test]
+    fn validate_safe_workspace_blocks_pc_home_home_and_secret_ancestors() {
+        let home = Path::new("/home/tester");
+        let pc_home = Path::new("/home/tester/.config/pc");
+        let project = Path::new("/home/tester/project");
+
+        assert!(validate_safe_workspace(project, pc_home, Some(home), true).is_ok());
+        assert!(validate_safe_workspace(home, pc_home, Some(home), true).is_err());
+        assert!(validate_safe_workspace(Path::new("/"), pc_home, Some(home), true).is_err());
+        assert!(
+            validate_safe_workspace(&home.join(".config"), pc_home, Some(home), true).is_err()
+        );
+        assert!(validate_safe_workspace(&home.join(".ssh"), pc_home, Some(home), true).is_err());
+        assert!(validate_safe_workspace(pc_home, pc_home, Some(home), false).is_err());
+        assert!(validate_safe_workspace(home, pc_home, Some(home), false).is_err());
+        assert!(validate_safe_workspace(project, pc_home, Some(home), false).is_ok());
+    }
 }

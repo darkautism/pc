@@ -1,7 +1,8 @@
 use std::{
-    net::SocketAddr,
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -9,8 +10,8 @@ use anyhow::{Context, ensure};
 use axum::{
     Router,
     body::{Body, to_bytes},
-    extract::{DefaultBodyLimit, Request},
-    http::header,
+    extract::{ConnectInfo, DefaultBodyLimit, Request, State},
+    http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
@@ -19,7 +20,7 @@ use notify::{EventKind, RecursiveMode, Watcher};
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
-use tower_http::trace::TraceLayer;
+use tower_http::{limit::RequestBodyLimitLayer, trace::TraceLayer};
 use tracing::{info, warn};
 use url::Url;
 
@@ -38,8 +39,8 @@ struct Args {
     #[command(subcommand)]
     command: Option<CliCommand>,
 
-    #[arg(long, env = "PC_LISTEN", default_value = "0.0.0.0:8686")]
-    listen: SocketAddr,
+    #[arg(long, env = "PC_LISTEN")]
+    listen: Option<SocketAddr>,
 
     #[arg(long, env = "PC_PUBLIC_URL")]
     public_url: Option<String>,
@@ -89,6 +90,7 @@ enum CliCommand {
 pub(crate) struct AppState {
     pub public_url: Option<String>,
     pub oauth_password: Option<String>,
+    pub home: PathBuf,
     pub workspace: PathBuf,
     pub security: SecurityConfig,
     pub sandbox: Option<Arc<SafeSandbox>>,
@@ -115,6 +117,14 @@ async fn async_main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("pc=info"));
     tracing_subscriber::fmt().with_env_filter(log_filter).init();
 
+    #[cfg(target_os = "linux")]
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        warn!(
+            error = %std::io::Error::last_os_error(),
+            "failed to disable process dumpability (PR_SET_DUMPABLE=0)"
+        );
+    }
+
     info!(
         version = env!("CARGO_PKG_VERSION"),
         git_sha = env!("PC_BUILD_GIT_SHA"),
@@ -133,6 +143,7 @@ async fn async_main() -> anyhow::Result<()> {
         public_url,
         production,
         allowed_redirect_hosts,
+        listen,
         task_log_retention_secs,
         security,
     } = config::load_or_create(
@@ -143,6 +154,7 @@ async fn async_main() -> anyhow::Result<()> {
             public_url: args.public_url.clone(),
             production: args.production,
             allowed_redirect_hosts: args.allowed_redirect_hosts.as_deref().map(parse_hosts),
+            listen: args.listen,
             task_log_retention_secs: args.task_log_retention_secs,
             security_mode: args.security_mode,
             security_network: args.security_network,
@@ -187,13 +199,8 @@ async fn async_main() -> anyhow::Result<()> {
         .with_context(|| format!("canonicalize workspace {}", workspace.display()))?;
     let sandbox = if security.mode == SecurityMode::Safe {
         Some(Arc::new(
-            SafeSandbox::start(
-                &workspace,
-                &home.join("tmp"),
-                security.network,
-                security.protect_secrets,
-            )
-            .await?,
+            SafeSandbox::start(&workspace, &home, security.network, security.protect_secrets)
+                .await?,
         ))
     } else {
         None
@@ -202,6 +209,7 @@ async fn async_main() -> anyhow::Result<()> {
     let state = Arc::new(AppState {
         public_url,
         oauth_password,
+        home: home.clone(),
         workspace,
         security,
         sandbox,
@@ -264,27 +272,37 @@ async fn async_main() -> anyhow::Result<()> {
         root_mcp_config,
     );
 
-    let mcp_router = Router::<Arc<AppState>>::new()
-        .route_service("/", root_mcp_service)
-        .route_service("/mcp", mcp_service)
-        .route_layer(middleware::from_fn_with_state(
-            oauth_state.clone(),
-            oauth::require_mcp_auth,
-        ))
-        .route_layer(middleware::from_fn(normalize_chatgpt_action_scan))
-        .route_layer(middleware::from_fn(mcp_streamable_response_headers));
+    let mcp_router = build_mcp_router(root_mcp_service, mcp_service, oauth_state.clone());
+    let rate_limiter = Arc::new(OAuthRateLimiter::default());
+
+    let trace_layer = TraceLayer::new_for_http().make_span_with(|request: &Request| {
+        tracing::debug_span!(
+            "http_request",
+            method = %request.method(),
+            path = %request.uri().path(),
+        )
+    });
 
     let app = Router::new()
         .merge(oauth::router(oauth_state.clone()))
         .merge(mcp_router)
         .layer(DefaultBodyLimit::max(1024 * 1024))
-        .layer(TraceLayer::new_for_http())
+        .layer(RequestBodyLimitLayer::new(1024 * 1024))
+        .layer(middleware::from_fn_with_state(
+            rate_limiter,
+            rate_limit_oauth,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_response_headers,
+        ))
+        .layer(trace_layer)
         .layer(middleware::from_fn(log_http_request))
         .with_state(state.clone());
 
-    let listener = tokio::net::TcpListener::bind(args.listen).await?;
+    let listener = tokio::net::TcpListener::bind(listen).await?;
     info!(
-        listen = %args.listen,
+        listen = %listen,
         workspace = %state.workspace.display(),
         security_mode = ?state.security.mode,
         task_log_retention_secs = state.task_log_retention.as_secs(),
@@ -292,8 +310,230 @@ async fn async_main() -> anyhow::Result<()> {
         git_sha = env!("PC_BUILD_GIT_SHA"),
         "pc listening"
     );
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
+}
+
+const OAUTH_RATE_WINDOW: Duration = Duration::from_secs(60);
+const MAX_RATE_LIMIT_ENTRIES: usize = 10_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum OAuthEndpoint {
+    Authorize,
+    Register,
+    Token,
+}
+
+impl OAuthEndpoint {
+    fn from_path(path: &str) -> Option<Self> {
+        match path {
+            "/mcp/oauth/authorize" => Some(Self::Authorize),
+            "/mcp/oauth/register" => Some(Self::Register),
+            "/mcp/oauth/token" => Some(Self::Token),
+            _ => None,
+        }
+    }
+
+    fn limits(self) -> (u32, u32) {
+        match self {
+            Self::Authorize => (10, 60),
+            Self::Register => (10, 30),
+            Self::Token => (20, 120),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WindowCounter {
+    window_start: Instant,
+    count: u32,
+}
+
+#[derive(Default)]
+struct RateLimitState {
+    per_client: HashMap<(OAuthEndpoint, IpAddr), WindowCounter>,
+    global: HashMap<OAuthEndpoint, WindowCounter>,
+}
+
+#[derive(Default)]
+struct OAuthRateLimiter {
+    inner: Mutex<RateLimitState>,
+}
+
+impl OAuthRateLimiter {
+    fn check(&self, path: &str, client_ip: IpAddr) -> bool {
+        self.check_at(path, client_ip, Instant::now())
+    }
+
+    fn check_at(&self, path: &str, client_ip: IpAddr, now: Instant) -> bool {
+        let Some(endpoint) = OAuthEndpoint::from_path(path) else {
+            return true;
+        };
+        let (per_client_limit, global_limit) = endpoint.limits();
+
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let global_entry = state.global.entry(endpoint).or_insert(WindowCounter {
+            window_start: now,
+            count: 0,
+        });
+        if now.duration_since(global_entry.window_start) >= OAUTH_RATE_WINDOW {
+            global_entry.window_start = now;
+            global_entry.count = 0;
+        }
+        if global_entry.count >= global_limit {
+            return false;
+        }
+
+        if !state.per_client.contains_key(&(endpoint, client_ip))
+            && state.per_client.len() >= MAX_RATE_LIMIT_ENTRIES
+        {
+            state
+                .per_client
+                .retain(|_, counter| now.duration_since(counter.window_start) < OAUTH_RATE_WINDOW);
+            if state.per_client.len() >= MAX_RATE_LIMIT_ENTRIES {
+                return false;
+            }
+        }
+
+        let client_entry = state
+            .per_client
+            .entry((endpoint, client_ip))
+            .or_insert(WindowCounter {
+                window_start: now,
+                count: 0,
+            });
+        if now.duration_since(client_entry.window_start) >= OAUTH_RATE_WINDOW {
+            client_entry.window_start = now;
+            client_entry.count = 0;
+        }
+        if client_entry.count >= per_client_limit {
+            return false;
+        }
+
+        client_entry.count += 1;
+        state.global.get_mut(&endpoint).expect("global entry").count += 1;
+        true
+    }
+}
+
+fn is_trusted_proxy_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback()
+                || a == 10
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && b == 168)
+                || (a == 100 && (64..=127).contains(&b))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_trusted_proxy_ip(IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn extract_client_ip(request: &Request) -> IpAddr {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+
+    if !peer.is_unspecified()
+        && is_trusted_proxy_ip(peer)
+        && let Some(forwarded) = request
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|value| value.to_str().ok())
+        && let Some(ip) = forwarded
+            .split(',')
+            .rev()
+            .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+            .next()
+    {
+        return ip;
+    }
+    peer
+}
+
+async fn rate_limit_oauth(
+    State(limiter): State<Arc<OAuthRateLimiter>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let client_ip = extract_client_ip(&request);
+    if !limiter.check(request.uri().path(), client_ip) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, "60")],
+            "rate limit exceeded",
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
+async fn security_response_headers(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let is_oauth = request.uri().path().starts_with("/mcp/oauth/");
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+        ),
+    );
+    if is_oauth {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    if state.production {
+        headers.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+    }
+    response
+}
+
+fn build_mcp_router(
+    root_mcp_service: StreamableHttpService<PcMcp, LocalSessionManager>,
+    mcp_service: StreamableHttpService<PcMcp, LocalSessionManager>,
+    oauth_state: Arc<OAuthState>,
+) -> Router<Arc<AppState>> {
+    Router::<Arc<AppState>>::new()
+        .route_service("/", root_mcp_service)
+        .route_service("/mcp", mcp_service)
+        .route_layer(middleware::from_fn(normalize_chatgpt_action_scan))
+        .route_layer(middleware::from_fn(mcp_streamable_response_headers))
+        .route_layer(middleware::from_fn_with_state(
+            oauth_state,
+            oauth::require_mcp_auth,
+        ))
 }
 
 async fn mcp_streamable_response_headers(request: Request, next: Next) -> Response {
@@ -330,7 +570,16 @@ async fn normalize_chatgpt_action_scan(request: Request, next: Next) -> Response
         .to_string();
 
     let (mut parts, body) = request.into_parts();
-    let Ok(bytes) = to_bytes(body, 1024 * 1024).await else {
+    let Ok(read_result) =
+        tokio::time::timeout(Duration::from_secs(10), to_bytes(body, 1024 * 1024)).await
+    else {
+        return (
+            axum::http::StatusCode::REQUEST_TIMEOUT,
+            "tools/list request body timeout",
+        )
+            .into_response();
+    };
+    let Ok(bytes) = read_result else {
         return (
             axum::http::StatusCode::BAD_REQUEST,
             "invalid tools/list request body",
@@ -362,6 +611,7 @@ async fn normalize_chatgpt_action_scan(request: Request, next: Next) -> Response
         let request = Request::from_parts(parts, Body::from(bytes));
         return next.run(request).await;
     };
+    parts.headers.remove(header::TRANSFER_ENCODING);
     if let Ok(value) = header::HeaderValue::from_str(&rewritten.len().to_string()) {
         parts.headers.insert(header::CONTENT_LENGTH, value);
     }
@@ -372,6 +622,12 @@ async fn normalize_chatgpt_action_scan(request: Request, next: Next) -> Response
 async fn log_http_request(request: Request, next: Next) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_string();
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("-")
+        .to_string();
     let mcp_method = request
         .headers()
         .get("mcp-method")
@@ -388,22 +644,80 @@ async fn log_http_request(request: Request, next: Next) -> Response {
 
     info!(
         method = %method,
+        host = %host,
         path = %path,
         mcp_method = %mcp_method,
         protocol_version = %protocol_version,
         "http request"
     );
+
+    let (request, register_body) =
+        if method == axum::http::Method::POST && path == "/mcp/oauth/register" {
+            let (parts, body) = request.into_parts();
+            match to_bytes(body, 64 * 1024).await {
+                Ok(bytes) => (
+                    Request::from_parts(parts, Body::from(bytes.clone())),
+                    Some(bytes),
+                ),
+                Err(error) => {
+                    warn!(%error, "read /mcp/oauth/register request body for diagnostics failed");
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        "invalid registration request body",
+                    )
+                        .into_response();
+                }
+            }
+        } else {
+            (request, None)
+        };
+
     let response = next.run(request).await;
+    let status = response.status();
+    let response = if let Some(req_bytes) = register_body
+        && !status.is_success()
+    {
+        let (parts, body) = response.into_parts();
+        let resp_bytes = to_bytes(body, 1024).await.unwrap_or_default();
+        let resp_preview: String = String::from_utf8_lossy(&resp_bytes)
+            .chars()
+            .take(512)
+            .collect();
+        let req_summary = summarize_register_request(&req_bytes);
+        warn!(
+            status = %status,
+            request = %req_summary,
+            response = %resp_preview,
+            "oauth dynamic client registration rejected"
+        );
+        Response::from_parts(parts, Body::from(resp_bytes))
+    } else {
+        response
+    };
+
     info!(
         method = %method,
+        host = %host,
         path = %path,
         mcp_method = %mcp_method,
         protocol_version = %protocol_version,
-        status = %response.status(),
+        status = %status,
         elapsed_ms = started.elapsed().as_millis(),
         "http response"
     );
     response
+}
+
+fn summarize_register_request(bytes: &[u8]) -> String {
+    match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(value) => serde_json::json!({
+            "redirect_uris": value.get("redirect_uris"),
+            "token_endpoint_auth_method": value.get("token_endpoint_auth_method"),
+            "client_name": value.get("client_name"),
+        })
+        .to_string(),
+        Err(error) => format!("non-json ({} bytes): {error}", bytes.len()),
+    }
 }
 
 fn parse_hosts(raw: &str) -> Vec<String> {
@@ -489,6 +803,10 @@ fn spawn_oauth_redirect_allowlist_watch(
 
 fn validate_public_url(raw: &str) -> anyhow::Result<()> {
     let parsed = Url::parse(raw).context("parse public_url")?;
+    ensure!(
+        matches!(parsed.scheme(), "http" | "https"),
+        "public_url scheme must be http or https"
+    );
     ensure!(
         parsed.host_str().is_some(),
         "public_url must contain a host"
@@ -579,6 +897,7 @@ mod tests {
         let state = Arc::new(AppState {
             public_url: None,
             oauth_password: None,
+            home: workspace.join(".pc-home"),
             workspace: workspace.clone(),
             security: crate::config::SecurityConfig::default(),
             sandbox: None,
@@ -699,5 +1018,284 @@ mod tests {
             .await
             .expect("read response");
         String::from_utf8(response).expect("HTTP response is UTF-8")
+    }
+
+    #[test]
+    fn default_listen_address_is_loopback() {
+        let parsed = Args::try_parse_from(["pc"]).expect("parse default args");
+        assert_eq!(parsed.listen, None);
+        let cfg = PcConfig::default();
+        assert!(cfg.listen.ip().is_loopback());
+        assert_eq!(cfg.listen.to_string(), "127.0.0.1:8686");
+    }
+
+    #[test]
+    fn oauth_rate_limiter_enforces_per_client_and_global_limits() {
+        let limiter = OAuthRateLimiter::default();
+        let now = Instant::now();
+        let c1 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        let c2 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2));
+        let c3 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3));
+        let c4 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 4));
+
+        // Per-client cap for /mcp/oauth/register is 10.
+        for _ in 0..10 {
+            assert!(limiter.check_at("/mcp/oauth/register", c1, now));
+        }
+        assert!(!limiter.check_at("/mcp/oauth/register", c1, now));
+
+        // Other clients still allowed until global cap (30) is reached.
+        for _ in 0..10 {
+            assert!(limiter.check_at("/mcp/oauth/register", c2, now));
+        }
+        for _ in 0..10 {
+            assert!(limiter.check_at("/mcp/oauth/register", c3, now));
+        }
+        assert!(!limiter.check_at("/mcp/oauth/register", c4, now));
+
+        // Normal MCP endpoint is not limited.
+        for _ in 0..50 {
+            assert!(limiter.check_at("/mcp", c1, now));
+        }
+
+        // Window resets after 60s.
+        let later = now + Duration::from_secs(61);
+        assert!(limiter.check_at("/mcp/oauth/register", c1, later));
+    }
+
+    #[tokio::test]
+    async fn security_headers_are_applied_to_responses() {
+        use axum::routing::get;
+
+        let workspace =
+            std::env::temp_dir().join(format!("pc-sec-headers-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+
+        let state = Arc::new(AppState {
+            public_url: Some("https://pc.example.com".into()),
+            oauth_password: None,
+            home: workspace.join(".pc-home"),
+            workspace: workspace.clone(),
+            security: crate::config::SecurityConfig::default(),
+            sandbox: None,
+            allowed_redirect_hosts: vec!["client.example.com".into()],
+            production: true,
+            task_log_retention: Duration::from_secs(3600),
+            processes: ProcessRegistry::default(),
+        });
+
+        let app = Router::new()
+            .route("/mcp/oauth/authorize", get(|| async { "ok" }))
+            .route(
+                "/.well-known/oauth-authorization-server",
+                get(|| async { "ok" }),
+            )
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                security_response_headers,
+            ))
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+
+        let check = |path: &str| {
+            let path = path.to_string();
+            async move {
+                let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+                stream.write_all(req.as_bytes()).await.unwrap();
+                let mut buf = Vec::new();
+                stream.read_to_end(&mut buf).await.unwrap();
+                String::from_utf8(buf).unwrap().to_ascii_lowercase()
+            }
+        };
+
+        let oauth_resp = check("/mcp/oauth/authorize").await;
+        assert!(oauth_resp.contains("x-frame-options: deny"));
+        assert!(oauth_resp.contains("x-content-type-options: nosniff"));
+        assert!(oauth_resp.contains("referrer-policy: no-referrer"));
+        assert!(oauth_resp.contains("cache-control: no-store"));
+        assert!(oauth_resp.contains("strict-transport-security: max-age=31536000; includesubdomains"));
+        assert!(oauth_resp.contains("content-security-policy:"));
+        assert!(!oauth_resp.contains("form-action"));
+
+        let meta_resp = check("/.well-known/oauth-authorization-server").await;
+        assert!(meta_resp.contains("x-frame-options: deny"));
+        assert!(meta_resp.contains("strict-transport-security: max-age=31536000; includesubdomains"));
+        assert!(!meta_resp.contains("cache-control: no-store"));
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(workspace).await;
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_tools_list_is_rejected_before_body_rewrite() {
+        let root = std::env::temp_dir().join(format!("pc-auth-order-{}", uuid::Uuid::new_v4()));
+        let home = root.join("home");
+        let workspace = root.join("workspace");
+        tokio::fs::create_dir_all(&home).await.unwrap();
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+
+        let state = Arc::new(AppState {
+            public_url: None,
+            oauth_password: Some("test-password-123456".to_string()),
+            home: home.clone(),
+            workspace: workspace.clone(),
+            security: crate::config::SecurityConfig::default(),
+            sandbox: None,
+            allowed_redirect_hosts: Vec::new(),
+            production: false,
+            task_log_retention: Duration::from_secs(3600),
+            processes: ProcessRegistry::default(),
+        });
+        let oauth_state = Arc::new(
+            OAuthState::open(
+                home.join("oauth.db"),
+                OAuthConfig {
+                    service_name: "pc".into(),
+                    scope: "pc".into(),
+                    public_url: None,
+                    oauth_password: state.oauth_password.clone(),
+                    default_host: "127.0.0.1:8686".into(),
+                    token_prefixes: TokenPrefixes::new("pc"),
+                    redirect_policy: RedirectPolicy::Restricted {
+                        production: false,
+                        allowed_hosts: Vec::new(),
+                    },
+                    client_id_metadata_document_supported: true,
+                },
+            )
+            .await
+            .expect("open OAuth DB"),
+        );
+
+        let service_state = state.clone();
+        let mcp_service = StreamableHttpService::new(
+            move || Ok(PcMcp::new(service_state.clone())),
+            LocalSessionManager::default().into(),
+            mcp_http_config(None).expect("MCP HTTP config"),
+        );
+        let root_state = state.clone();
+        let root_mcp_service = StreamableHttpService::new(
+            move || Ok(PcMcp::new(root_state.clone())),
+            LocalSessionManager::default().into(),
+            mcp_http_config(None).expect("root MCP HTTP config"),
+        );
+
+        let app = Router::new()
+            .merge(build_mcp_router(
+                root_mcp_service,
+                mcp_service,
+                oauth_state,
+            ))
+            .layer(DefaultBodyLimit::max(1024 * 1024))
+            .layer(RequestBodyLimitLayer::new(1024 * 1024))
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+
+        // Send truncated body with Content-Length: 100 and Mcp-Method: tools/list without auth.
+        // If body rewrite ran before auth, it would return 400 Bad Request; auth first returns 401.
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect test server");
+        let request = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nMcp-Method: tools/list\r\nConnection: close\r\nContent-Length: 100\r\n\r\nhello"
+        );
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("write truncated request");
+        stream.shutdown().await.expect("half-close write");
+        let mut response = Vec::new();
+        stream
+            .read_to_end(&mut response)
+            .await
+            .expect("read response");
+        let response = String::from_utf8(response).expect("UTF-8 response");
+        assert!(
+            response.starts_with("HTTP/1.1 401"),
+            "expected 401 before body read/rewrite, got: {response}"
+        );
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[tokio::test]
+    async fn request_body_limit_rejects_oversized_payload_with_413() {
+        let workspace =
+            std::env::temp_dir().join(format!("pc-body-limit-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+
+        let state = Arc::new(AppState {
+            public_url: None,
+            oauth_password: None,
+            home: workspace.join(".pc-home"),
+            workspace: workspace.clone(),
+            security: crate::config::SecurityConfig::default(),
+            sandbox: None,
+            allowed_redirect_hosts: Vec::new(),
+            production: false,
+            task_log_retention: Duration::from_secs(3600),
+            processes: ProcessRegistry::default(),
+        });
+        let service_state = state.clone();
+        let service = StreamableHttpService::new(
+            move || Ok(PcMcp::new(service_state.clone())),
+            LocalSessionManager::default().into(),
+            mcp_http_config(None).expect("MCP HTTP config"),
+        );
+
+        let app = Router::new()
+            .route_service("/mcp", service)
+            .layer(DefaultBodyLimit::max(1024 * 1024))
+            .layer(RequestBodyLimitLayer::new(1024 * 1024))
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect test server");
+        let oversized_len = 1024 * 1024 + 1;
+        let request = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {oversized_len}\r\n\r\n"
+        );
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("write oversized headers");
+        let mut response = Vec::new();
+        stream
+            .read_to_end(&mut response)
+            .await
+            .expect("read response");
+        let response = String::from_utf8(response).expect("UTF-8 response");
+        assert!(
+            response.starts_with("HTTP/1.1 413"),
+            "expected 413 Payload Too Large, got: {response}"
+        );
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(workspace).await;
     }
 }

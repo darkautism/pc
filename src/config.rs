@@ -1,9 +1,16 @@
-use std::path::{Path, PathBuf};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
+};
 
 use anyhow::Context;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+pub fn default_listen_addr() -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8686)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -13,6 +20,7 @@ pub struct PcConfig {
     pub public_url: Option<String>,
     pub production: bool,
     pub allowed_redirect_hosts: Vec<String>,
+    pub listen: SocketAddr,
     pub task_log_retention_secs: u64,
     pub security: SecurityConfig,
 }
@@ -25,6 +33,7 @@ impl Default for PcConfig {
             public_url: None,
             production: false,
             allowed_redirect_hosts: Vec::new(),
+            listen: default_listen_addr(),
             task_log_retention_secs: 2 * 60 * 60,
             security: SecurityConfig::default(),
         }
@@ -70,6 +79,7 @@ pub struct ConfigOverrides {
     pub public_url: Option<String>,
     pub production: Option<bool>,
     pub allowed_redirect_hosts: Option<Vec<String>>,
+    pub listen: Option<SocketAddr>,
     pub task_log_retention_secs: Option<u64>,
     pub security_mode: Option<SecurityMode>,
     pub security_network: Option<bool>,
@@ -103,11 +113,11 @@ pub async fn load_or_create(home: &Path, overrides: ConfigOverrides) -> anyhow::
     set_private_dir(home).await?;
 
     let path = home.join("config.yaml");
-    let mut created = false;
-    let mut config = match tokio::fs::read_to_string(&path).await {
+    let mut needs_write = false;
+    let mut file_config = match tokio::fs::read_to_string(&path).await {
         Ok(text) => parse_config(&text, &path)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            created = true;
+            needs_write = true;
             PcConfig::default()
         }
         Err(error) => {
@@ -115,20 +125,71 @@ pub async fn load_or_create(home: &Path, overrides: ConfigOverrides) -> anyhow::
         }
     };
 
-    apply_overrides(&mut config, &overrides);
-    if config.oauth_password.as_deref().is_none_or(str::is_empty) {
-        config.oauth_password = Some(generate_oauth_password());
-        created = true;
+    if file_config.oauth_password.as_deref().is_none_or(str::is_empty)
+        && overrides
+            .oauth_password
+            .as_deref()
+            .is_none_or(str::is_empty)
+    {
+        file_config.oauth_password = Some(generate_oauth_password());
+        needs_write = true;
     }
 
-    if created {
-        let text = serde_yaml::to_string(&config).context("serialize pc config")?;
-        tokio::fs::write(&path, text)
-            .await
-            .with_context(|| format!("write {}", path.display()))?;
+    if needs_write {
+        let text = serde_yaml::to_string(&file_config).context("serialize pc config")?;
+        write_private_file_atomic(&path, &text).await?;
+    } else {
+        set_private_file(&path).await?;
     }
-    set_private_file(&path).await?;
-    Ok(config)
+
+    let mut runtime_config = file_config;
+    apply_overrides(&mut runtime_config, &overrides);
+    Ok(runtime_config)
+}
+
+async fn write_private_file_atomic(path: &Path, content: &str) -> anyhow::Result<()> {
+    let parent = path
+        .parent()
+        .with_context(|| format!("config path has no parent: {}", path.display()))?
+        .to_path_buf();
+    let dest = path.to_path_buf();
+    let payload = content.to_string();
+
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        use std::io::Write;
+
+        let temp = parent.join(format!(".config.yaml.tmp-{}", Uuid::new_v4()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+
+        let write_result = (|| -> anyhow::Result<()> {
+            let mut file = options
+                .open(&temp)
+                .with_context(|| format!("create temporary config {}", temp.display()))?;
+            file.write_all(payload.as_bytes())
+                .with_context(|| format!("write temporary config {}", temp.display()))?;
+            file.sync_all()
+                .with_context(|| format!("sync temporary config {}", temp.display()))?;
+            std::fs::rename(&temp, &dest)
+                .with_context(|| format!("install config {}", dest.display()))?;
+            Ok(())
+        })();
+
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        write_result
+    })
+    .await
+    .context("join config write task")??;
+
+    set_private_file(path).await?;
+    Ok(())
 }
 
 fn generate_oauth_password() -> String {
@@ -224,6 +285,73 @@ mod tests {
         assert_eq!(password.len(), 64);
         assert!(password.bytes().all(|byte| byte.is_ascii_hexdigit()));
     }
+
+    #[tokio::test]
+    async fn load_or_create_does_not_persist_overrides_and_sets_private_mode() {
+        let home = std::env::temp_dir().join(format!("pc-config-test-{}", Uuid::new_v4()));
+        let override_workspace = home.join("override-workspace");
+        let override_password = "transient-cli-override-password".to_string();
+
+        let runtime = load_or_create(
+            &home,
+            ConfigOverrides {
+                workspace: Some(override_workspace.clone()),
+                oauth_password: Some(override_password.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("load_or_create with overrides");
+
+        assert_eq!(runtime.workspace, override_workspace);
+        assert_eq!(
+            runtime.oauth_password.as_deref(),
+            Some(override_password.as_str())
+        );
+
+        let config_path = home.join("config.yaml");
+        let persisted = load_existing(&home).await.expect("read persisted config");
+        assert_ne!(persisted.workspace, override_workspace);
+        assert_eq!(persisted.oauth_password, None);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&config_path)
+                .expect("stat config.yaml")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Subsequent startup without overrides generates and persists oauth_password.
+        let second = load_or_create(&home, ConfigOverrides::default())
+            .await
+            .expect("load_or_create without overrides");
+        let generated = second
+            .oauth_password
+            .as_deref()
+            .expect("generated oauth_password");
+        assert_eq!(generated.len(), 64);
+        let reloaded = load_existing(&home)
+            .await
+            .expect("reload persisted config");
+        assert_eq!(reloaded.oauth_password.as_deref(), Some(generated));
+
+        let _ = tokio::fs::remove_dir_all(home).await;
+    }
+
+    #[test]
+    fn config_listen_defaults_to_loopback_and_parses_explicit_addr() {
+        let default_cfg: PcConfig = serde_yaml::from_str("workspace: /tmp\n").expect("parse yaml");
+        assert_eq!(default_cfg.listen.to_string(), "127.0.0.1:8686");
+
+        let explicit_cfg: PcConfig =
+            serde_yaml::from_str("workspace: /tmp\nlisten: \"192.0.2.10:8686\"\n")
+                .expect("parse explicit listen yaml");
+        assert_eq!(explicit_cfg.listen.to_string(), "192.0.2.10:8686");
+    }
 }
 
 #[cfg(unix)]
@@ -254,7 +382,7 @@ fn apply_overrides(config: &mut PcConfig, overrides: &ConfigOverrides) {
     if let Some(workspace) = overrides.workspace.as_ref() {
         config.workspace = workspace.clone();
     }
-    if let Some(oauth_password) = overrides.oauth_password.as_ref() {
+    if let Some(oauth_password) = overrides.oauth_password.as_ref().filter(|v| !v.is_empty()) {
         config.oauth_password = Some(oauth_password.clone());
     }
     if let Some(public_url) = overrides.public_url.as_ref() {
@@ -265,6 +393,9 @@ fn apply_overrides(config: &mut PcConfig, overrides: &ConfigOverrides) {
     }
     if let Some(allowed_redirect_hosts) = overrides.allowed_redirect_hosts.as_ref() {
         config.allowed_redirect_hosts = allowed_redirect_hosts.clone();
+    }
+    if let Some(listen) = overrides.listen {
+        config.listen = listen;
     }
     if let Some(task_log_retention_secs) = overrides.task_log_retention_secs {
         config.task_log_retention_secs = task_log_retention_secs;

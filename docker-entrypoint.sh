@@ -78,6 +78,7 @@ tmp="$config.tmp.$$"
     printf 'allowed_redirect_hosts:\n'
     old_ifs="$IFS"
     IFS=','
+    set -f
     for host in $PC_ALLOWED_REDIRECT_HOSTS; do
       host="$(printf '%s' "$host" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
       [ -z "$host" ] && continue
@@ -85,6 +86,7 @@ tmp="$config.tmp.$$"
       yaml_string "$host"
       printf '\n'
     done
+    set +f
     IFS="$old_ifs"
   else
     printf 'allowed_redirect_hosts: []\n'
@@ -97,5 +99,6 @@ tmp="$config.tmp.$$"
 } > "$tmp"
 
 mv "$tmp" "$config"
+unset PC_OAUTH_PASSWORD
 exec pc "$@"
 

@@ -16,11 +16,15 @@ RUN apt-get update \
         git \
         openssh-client \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /app/data /workspace
+    && mkdir -p /app/data /workspace \
+    && useradd --system --uid 1000 --create-home --home-dir /home/pc --shell /bin/bash pc
 
 COPY --from=builder /src/target/release/pc /usr/local/bin/pc
 COPY docker-entrypoint.sh /usr/local/bin/pc-entrypoint
-RUN chmod 0755 /usr/local/bin/pc-entrypoint
+RUN chmod 0755 /usr/local/bin/pc-entrypoint \
+    && chown -R pc:pc /app /workspace
+
+USER pc
 
 WORKDIR /app
 

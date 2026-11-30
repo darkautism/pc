@@ -213,6 +213,16 @@ fn xml_escape(value: &str) -> String {
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn launchd_log_path(spec: &ServiceSpec) -> PathBuf {
+    spec.environment
+        .iter()
+        .find(|(key, _)| key == "PC_HOME")
+        .map(|(_, value)| PathBuf::from(value))
+        .unwrap_or_else(|| spec.user_home.join(".config").join("pc"))
+        .join("pc.log")
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn render_launchd_plist(spec: &ServiceSpec) -> String {
     let mut environment = String::new();
     for (key, value) in &spec.environment {
@@ -222,6 +232,7 @@ fn render_launchd_plist(spec: &ServiceSpec) -> String {
             xml_escape(value)
         ));
     }
+    let log_path = launchd_log_path(spec);
 
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -239,6 +250,10 @@ fn render_launchd_plist(spec: &ServiceSpec) -> String {
     <key>EnvironmentVariables</key>
     <dict>
 {environment}    </dict>
+    <key>StandardOutPath</key>
+    <string>{log_path}</string>
+    <key>StandardErrorPath</key>
+    <string>{log_path}</string>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
@@ -254,6 +269,7 @@ fn render_launchd_plist(spec: &ServiceSpec) -> String {
         label = LAUNCHD_LABEL,
         binary = xml_escape(&spec.binary.to_string_lossy()),
         working_directory = xml_escape(&spec.user_home.to_string_lossy()),
+        log_path = xml_escape(&log_path.to_string_lossy()),
     )
 }
 
@@ -327,6 +343,25 @@ mod macos {
 
         match action {
             ServiceAction::Install => {
+                let log_path = launchd_log_path(spec);
+                if let Some(parent) = log_path.parent() {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::create_dir_all(parent)
+                        .with_context(|| format!("create log directory {}", parent.display()))?;
+                    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                        .with_context(|| format!("protect log directory {}", parent.display()))?;
+                }
+                {
+                    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                    fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .mode(0o600)
+                        .open(&log_path)
+                        .with_context(|| format!("create service log {}", log_path.display()))?;
+                    fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600))
+                        .with_context(|| format!("protect service log {}", log_path.display()))?;
+                }
                 atomic_write(&plist, &render_launchd_plist(spec))?;
                 bootout_if_loaded(&target);
                 launchctl(&["bootstrap", &domain], Some(&plist))?;
@@ -462,6 +497,9 @@ mod tests {
         assert!(plist.contains("<key>SuccessfulExit</key>"));
         assert!(plist.contains("<key>PC_HOME</key>"));
         assert!(plist.contains("<key>HOME</key>"));
+        assert!(plist.contains("<key>StandardOutPath</key>"));
+        assert!(plist.contains("<key>StandardErrorPath</key>"));
+        assert!(plist.contains("<string>/Users/dev/.config/pc/pc.log</string>"));
         assert!(!plist.contains("PC_OAUTH_PASSWORD"));
     }
 

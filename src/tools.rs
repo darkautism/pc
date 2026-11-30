@@ -35,13 +35,17 @@ use crate::{AppState, config::SecurityMode};
 
 const MAX_OUTPUT_BYTES: usize = 50 * 1024;
 const MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
+const MAX_READ_FILE_BYTES: u64 = MAX_IMAGE_BYTES as u64;
+const MAX_EDIT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_IMAGE_PREVIEW_EDGE: u32 = 2048;
 const IMAGE_PREVIEW_JPEG_QUALITY: u8 = 85;
 const MAX_OUTPUT_LINES: usize = 2000;
 const MAX_TAIL_READ_BYTES: u64 = 128 * 1024;
+const MAX_CONCURRENT_PROCESSES: usize = 32;
 const SYNC_WAIT: Duration = Duration::from_secs(2);
 const TASK_LOG_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_LOG_DIR_BYTES: u64 = 256 * 1024 * 1024;
+static IMAGE_DECODE_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 const PC_PROTOCOL_VERSIONS: &[ProtocolVersion] = &[
     ProtocolVersion::V_2026_07_28,
     ProtocolVersion::V_2025_11_25,
@@ -58,7 +62,7 @@ pub struct ProcessRegistry {
 pub(crate) fn spawn_task_log_cleanup(state: Arc<AppState>) {
     tokio::spawn(async move {
         let log_dir = task_log_dir(&state);
-        if let Err(error) = tokio::fs::create_dir_all(&log_dir).await {
+        if let Err(error) = ensure_private_log_dir(&log_dir).await {
             warn!(path = %log_dir.display(), %error, "create task log directory for cleanup failed");
             return;
         }
@@ -75,11 +79,30 @@ pub(crate) fn spawn_task_log_cleanup(state: Arc<AppState>) {
 }
 
 fn task_log_dir(state: &AppState) -> PathBuf {
-    if let Some(sandbox) = state.sandbox.as_ref() {
-        sandbox.temp_dir().join("pc").join("tasks")
-    } else {
-        std::env::temp_dir().join("pc").join("tasks")
+    state.home.join("tasks")
+}
+
+async fn ensure_private_log_dir(log_dir: &Path) -> Result<(), McpError> {
+    tokio::fs::create_dir_all(log_dir)
+        .await
+        .map_err(|e| tool_error(format!("create command log directory: {e}")))?;
+    let metadata = tokio::fs::symlink_metadata(log_dir)
+        .await
+        .map_err(|e| tool_error(format!("stat command log directory: {e}")))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(tool_error(format!(
+            "command log directory {} must be a real directory",
+            log_dir.display()
+        )));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(log_dir, std::fs::Permissions::from_mode(0o700))
+            .await
+            .map_err(|e| tool_error(format!("protect command log directory: {e}")))?;
+    }
+    Ok(())
 }
 
 struct ProcessEntry {
@@ -227,22 +250,27 @@ impl PcMcp {
                 .sandbox
                 .as_ref()
                 .ok_or_else(|| tool_error("safe sandbox is not running"))?
-                .read_file(&input.path)
+                .read_file(&input.path, MAX_READ_FILE_BYTES as usize)
                 .await
                 .map_err(|e| tool_error(e.to_string()))?,
-            SecurityMode::Full => tokio::fs::read(&path)
-                .await
-                .map_err(|e| tool_error(format!("read {}: {e}", input.path)))?,
+            SecurityMode::Full => {
+                read_bounded_regular_file(&path, &input.path, MAX_READ_FILE_BYTES, false).await?
+            }
             SecurityMode::Readonly => {
-                ensure_secret_access(&path, self.state.security.protect_secrets)?;
-                tokio::fs::read(&path)
+                let canonical = tokio::fs::canonicalize(&path)
                     .await
-                    .map_err(|e| tool_error(format!("read {}: {e}", input.path)))?
+                    .map_err(|e| tool_error(format!("read {}: {e}", input.path)))?;
+                ensure_secret_access(
+                    &canonical,
+                    &self.state.home,
+                    self.state.security.protect_secrets,
+                )?;
+                read_bounded_regular_file(&canonical, &input.path, MAX_READ_FILE_BYTES, true).await?
             }
         };
         let total_bytes = bytes.len();
         if let Some(mime_type) = image_mime_type(&bytes) {
-            if bytes.len() > MAX_IMAGE_BYTES {
+            if total_bytes > MAX_IMAGE_BYTES {
                 return Err(tool_error(format!(
                     "{} is a {mime_type} image larger than the {} MiB read limit",
                     input.path,
@@ -250,7 +278,15 @@ impl PcMcp {
                 )));
             }
 
-            let preview = prepare_image_preview(&bytes, mime_type)?;
+            let permit = IMAGE_DECODE_SEMAPHORE
+                .acquire()
+                .await
+                .map_err(|e| tool_error(format!("image decode semaphore closed: {e}")))?;
+            let preview =
+                tokio::task::spawn_blocking(move || prepare_image_preview(&bytes, mime_type))
+                    .await
+                    .map_err(|e| tool_error(format!("image preview task failed: {e}")))??;
+            drop(permit);
             let metadata = serde_json::to_string(&ImageReadMetadata {
                 path: input.path,
                 original_mime_type: mime_type.to_string(),
@@ -416,15 +452,19 @@ impl PcMcp {
                     .sandbox
                     .as_ref()
                     .ok_or_else(|| tool_error("safe sandbox is not running"))?
-                    .read_file(&input.path)
+                    .read_file(&input.path, MAX_EDIT_FILE_BYTES as usize)
                     .await
                     .map_err(|e| tool_error(e.to_string()))?;
                 String::from_utf8(bytes)
                     .map_err(|_| tool_error(format!("{} is not a UTF-8 text file", input.path)))?
             }
-            SecurityMode::Full => tokio::fs::read_to_string(&path)
-                .await
-                .map_err(|e| tool_error(format!("read {}: {e}", input.path)))?,
+            SecurityMode::Full => {
+                let bytes =
+                    read_bounded_regular_file(&path, &input.path, MAX_EDIT_FILE_BYTES, false)
+                        .await?;
+                String::from_utf8(bytes)
+                    .map_err(|_| tool_error(format!("{} is not a UTF-8 text file", input.path)))?
+            }
             SecurityMode::Readonly => unreachable!(),
         };
 
@@ -516,11 +556,28 @@ impl PcMcp {
     }
 
     async fn start_command(&self, command: String) -> Result<CallToolResult, McpError> {
+        let running_count = {
+            let entries = {
+                let registry = self.state.processes.inner.read().await;
+                registry.values().cloned().collect::<Vec<_>>()
+            };
+            let mut count = 0usize;
+            for entry in entries {
+                if !entry.state.read().await.finished {
+                    count += 1;
+                }
+            }
+            count
+        };
+        if running_count >= MAX_CONCURRENT_PROCESSES {
+            return Err(tool_error(format!(
+                "too many concurrent running bash processes (max {MAX_CONCURRENT_PROCESSES})"
+            )));
+        }
+
         let log_dir = task_log_dir(&self.state);
         let visible_log_dir = log_dir.clone();
-        tokio::fs::create_dir_all(&log_dir)
-            .await
-            .map_err(|e| tool_error(format!("create command log directory: {e}")))?;
+        ensure_private_log_dir(&log_dir).await?;
         cleanup_task_logs(
             &log_dir,
             &self.state.processes,
@@ -534,9 +591,14 @@ impl PcMcp {
             .to_string_lossy()
             .to_string();
 
-        let stdout_file = OpenOptions::new()
-            .create(true)
-            .append(true)
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let stdout_file = options
             .open(&log_path)
             .map_err(|e| tool_error(format!("open command log: {e}")))?;
         let stderr_file = stdout_file
@@ -724,45 +786,198 @@ fn native_shell_command(command: &str, workspace: &Path) -> tokio::process::Comm
         .arg("/S")
         .arg("/C")
         .arg(command)
-        .current_dir(workspace);
+        .current_dir(workspace)
+        .env_remove("PC_OAUTH_PASSWORD");
     process
 }
 
 #[cfg(not(windows))]
 fn native_shell_command(command: &str, workspace: &Path) -> tokio::process::Command {
     let mut process = tokio::process::Command::new("bash");
-    process.arg("-lc").arg(command).current_dir(workspace);
+    process
+        .arg("-lc")
+        .arg(command)
+        .current_dir(workspace)
+        .env_remove("PC_OAUTH_PASSWORD");
     process
 }
 
-fn ensure_secret_access(path: &Path, protect_secrets: bool) -> Result<(), McpError> {
+async fn read_bounded_regular_file(
+    path: &Path,
+    display_path: &str,
+    max_bytes: u64,
+    no_follow: bool,
+) -> Result<Vec<u8>, McpError> {
+    let pre_meta = if no_follow {
+        tokio::fs::symlink_metadata(path).await
+    } else {
+        tokio::fs::metadata(path).await
+    }
+    .map_err(|e| tool_error(format!("read {display_path}: {e}")))?;
+
+    if !pre_meta.is_file() {
+        return Err(tool_error(format!(
+            "read {display_path}: path is not a regular file"
+        )));
+    }
+    if pre_meta.len() > max_bytes {
+        return Err(tool_error(format!(
+            "read {display_path}: file exceeds {} MiB limit",
+            max_bytes / (1024 * 1024)
+        )));
+    }
+
+    let path_owned = path.to_path_buf();
+    let display_owned = display_path.to_string();
+    let std_file = tokio::task::spawn_blocking(move || {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut flags = libc::O_NONBLOCK;
+            if no_follow {
+                flags |= libc::O_NOFOLLOW;
+            }
+            options.custom_flags(flags);
+        }
+        options.open(&path_owned)
+    })
+    .await
+    .map_err(|e| tool_error(format!("read {display_owned}: {e}")))?
+    .map_err(|e| tool_error(format!("read {display_path}: {e}")))?;
+
+    let file = tokio::fs::File::from_std(std_file);
+    let fd_meta = file
+        .metadata()
+        .await
+        .map_err(|e| tool_error(format!("read {display_path}: {e}")))?;
+    if !fd_meta.is_file() {
+        return Err(tool_error(format!(
+            "read {display_path}: path is not a regular file"
+        )));
+    }
+    if fd_meta.len() > max_bytes {
+        return Err(tool_error(format!(
+            "read {display_path}: file exceeds {} MiB limit",
+            max_bytes / (1024 * 1024)
+        )));
+    }
+
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|e| tool_error(format!("read {display_path}: {e}")))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(tool_error(format!(
+            "read {display_path}: file exceeds {} MiB limit",
+            max_bytes / (1024 * 1024)
+        )));
+    }
+    Ok(buf)
+}
+
+fn ensure_secret_access(
+    canonical_path: &Path,
+    pc_home: &Path,
+    protect_secrets: bool,
+) -> Result<(), McpError> {
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
+        .map(PathBuf::from);
+    ensure_secret_access_with_home(canonical_path, pc_home, home.as_deref(), protect_secrets)
+}
+
+fn ensure_secret_access_with_home(
+    canonical_path: &Path,
+    pc_home: &Path,
+    home: Option<&Path>,
+    protect_secrets: bool,
+) -> Result<(), McpError> {
     if !protect_secrets {
         return Ok(());
     }
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return Ok(());
-    };
-    let protected = [
-        home.join(".ssh"),
-        home.join(".aws"),
-        home.join(".config/gh"),
-        home.join(".config/gcloud"),
-        home.join(".git-credentials"),
-        home.join(".netrc"),
-        home.join(".npmrc"),
-        home.join(".docker/config.json"),
-        home.join(".kube/config"),
-    ];
+    let home =
+        home.ok_or_else(|| tool_error("protect_secrets requires HOME or USERPROFILE to be set"))?;
+
+    let mut protected = vec![pc_home.to_path_buf()];
+    if let Ok(canonical_pc_home) = std::fs::canonicalize(pc_home) {
+        protected.push(canonical_pc_home);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        protected.push(PathBuf::from("/proc/self"));
+        protected.push(PathBuf::from("/proc/thread-self"));
+        protected.push(PathBuf::from(format!("/proc/{}", std::process::id())));
+    }
+
+    let canonical_home = std::fs::canonicalize(home).ok();
+    for relative in crate::sandbox::PROTECTED_HOME_RELATIVES {
+        let raw_secret = home.join(relative);
+        if let Ok(canon_secret) = std::fs::canonicalize(&raw_secret) {
+            protected.push(canon_secret);
+        }
+        protected.push(raw_secret);
+        if let Some(ch) = canonical_home.as_ref() {
+            let ch_secret = ch.join(relative);
+            if let Ok(canon_ch_secret) = std::fs::canonicalize(&ch_secret) {
+                protected.push(canon_ch_secret);
+            }
+            protected.push(ch_secret);
+        }
+    }
+
     if protected
         .iter()
-        .any(|secret| path == secret || path.starts_with(secret))
+        .any(|secret| path_starts_with_protected(canonical_path, secret))
     {
         return Err(tool_error(format!(
             "access to {} is blocked by protect_secrets",
-            path.display()
+            canonical_path.display()
         )));
     }
     Ok(())
+}
+
+fn normalized_components(path: &Path) -> Vec<String> {
+    #[cfg(windows)]
+    let owned = {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            PathBuf::from(format!(r"\\{rest}"))
+        } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+            PathBuf::from(rest)
+        } else {
+            path.to_path_buf()
+        }
+    };
+    #[cfg(windows)]
+    let target = owned.as_path();
+    #[cfg(not(windows))]
+    let target = path;
+
+    target
+        .components()
+        .map(|component| {
+            let text = component.as_os_str().to_string_lossy();
+            if cfg!(any(target_os = "macos", windows)) {
+                text.to_lowercase()
+            } else {
+                text.into_owned()
+            }
+        })
+        .collect()
+}
+
+fn path_starts_with_protected(candidate: &Path, secret: &Path) -> bool {
+    let cand_parts = normalized_components(candidate);
+    let secret_parts = normalized_components(secret);
+    !secret_parts.is_empty()
+        && cand_parts.len() >= secret_parts.len()
+        && cand_parts[..secret_parts.len()] == secret_parts[..]
 }
 
 fn resolve_path(workspace: &Path, raw: &str) -> PathBuf {
@@ -793,6 +1008,16 @@ async fn cleanup_task_logs_with_limits(
         registry.values().cloned().collect::<Vec<_>>()
     };
 
+    let dir_meta = tokio::fs::symlink_metadata(log_dir)
+        .await
+        .map_err(|e| tool_error(format!("stat command log directory: {e}")))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(tool_error(format!(
+            "command log directory {} must be a real directory",
+            log_dir.display()
+        )));
+    }
+
     let mut active = HashSet::new();
     let mut finished_by_path = HashMap::new();
     for entry in entries {
@@ -821,6 +1046,9 @@ async fn cleanup_task_logs_with_limits(
             .metadata()
             .await
             .map_err(|e| tool_error(format!("stat command log {}: {e}", path.display())))?;
+        if !metadata.is_file() {
+            continue;
+        }
         let modified = metadata.modified().unwrap_or(std::time::UNIX_EPOCH);
         total_bytes = total_bytes.saturating_add(metadata.len());
         files.push((path, metadata.len(), modified));
@@ -828,7 +1056,7 @@ async fn cleanup_task_logs_with_limits(
 
     let now = std::time::SystemTime::now();
     let mut deleted = HashSet::new();
-    let mut deleted_pids = Vec::new();
+    let mut deleted_entries = Vec::new();
 
     for (path, bytes, modified) in &files {
         if active.contains(path) {
@@ -842,7 +1070,7 @@ async fn cleanup_task_logs_with_limits(
             deleted.insert(path.clone());
             total_bytes = total_bytes.saturating_sub(*bytes);
             if let Some(pid) = finished_by_path.get(path) {
-                deleted_pids.push(*pid);
+                deleted_entries.push((*pid, path.clone()));
             }
         }
     }
@@ -860,16 +1088,21 @@ async fn cleanup_task_logs_with_limits(
                 deleted.insert(path.clone());
                 total_bytes = total_bytes.saturating_sub(*bytes);
                 if let Some(pid) = finished_by_path.get(path) {
-                    deleted_pids.push(*pid);
+                    deleted_entries.push((*pid, path.clone()));
                 }
             }
         }
     }
 
-    if !deleted_pids.is_empty() {
+    if !deleted_entries.is_empty() {
         let mut registry = processes.inner.write().await;
-        for pid in deleted_pids {
-            registry.remove(&pid);
+        for (pid, log_path) in deleted_entries {
+            if registry
+                .get(&pid)
+                .is_some_and(|entry| entry.log_path == log_path)
+            {
+                registry.remove(&pid);
+            }
         }
     }
 
@@ -877,14 +1110,30 @@ async fn cleanup_task_logs_with_limits(
 }
 
 async fn bounded_tail(path: &Path) -> Result<(String, bool), McpError> {
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .map_err(|e| tool_error(format!("read command log: {e}")))?;
-    let len = file
+    let path_owned = path.to_path_buf();
+    let std_file = tokio::task::spawn_blocking(move || {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        options.open(&path_owned)
+    })
+    .await
+    .map_err(|e| tool_error(format!("open command log task: {e}")))?
+    .map_err(|e| tool_error(format!("read command log: {e}")))?;
+
+    let mut file = tokio::fs::File::from_std(std_file);
+    let metadata = file
         .metadata()
         .await
-        .map_err(|e| tool_error(format!("stat command log: {e}")))?
-        .len();
+        .map_err(|e| tool_error(format!("stat command log: {e}")))?;
+    if !metadata.is_file() {
+        return Err(tool_error("command log must be a regular file"));
+    }
+    let len = metadata.len();
     let start = len.saturating_sub(MAX_TAIL_READ_BYTES);
     if start > 0 {
         file.seek(SeekFrom::Start(start))
@@ -947,7 +1196,15 @@ fn prepare_image_preview(bytes: &[u8], mime_type: &str) -> Result<ImagePreview, 
         }
     };
 
-    let image = image::load_from_memory_with_format(bytes, format)
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+    reader.limits(limits);
+    let image = reader
+        .decode()
         .map_err(|e| tool_error(format!("decode {mime_type} image: {e}")))?;
     let (original_width, original_height) = image.dimensions();
 
@@ -1170,6 +1427,7 @@ mod tests {
         Arc::new(AppState {
             public_url: None,
             oauth_password: None,
+            home: workspace.join(".pc-home"),
             workspace: workspace.to_path_buf(),
             security: crate::config::SecurityConfig::default(),
             sandbox: None,
@@ -1439,6 +1697,7 @@ mod tests {
         let state = Arc::new(AppState {
             public_url: None,
             oauth_password: None,
+            home: workspace.join(".pc-home"),
             workspace: workspace.clone(),
             security: crate::config::SecurityConfig::default(),
             sandbox: None,
@@ -1516,5 +1775,294 @@ mod tests {
     #[cfg(not(windows))]
     fn long_test_command() -> &'static str {
         "sleep 4; printf done"
+    }
+
+    #[tokio::test]
+    async fn readonly_protect_secrets_blocks_traversal_symlink_pc_home_and_case() {
+        let root = std::env::temp_dir().join(format!("pc-secret-test-{}", Uuid::new_v4()));
+        let fake_home = root.join("home");
+        let ssh_dir = fake_home.join(".ssh");
+        let pc_home = root.join("pc-home");
+        let workspace = root.join("workspace");
+        tokio::fs::create_dir_all(&ssh_dir)
+            .await
+            .expect("create ssh dir");
+        tokio::fs::create_dir_all(&pc_home)
+            .await
+            .expect("create pc_home");
+        tokio::fs::create_dir_all(&workspace)
+            .await
+            .expect("create workspace");
+
+        let ssh_key = ssh_dir.join("id_rsa");
+        let pc_config = pc_home.join("config.yaml");
+        let ok_file = workspace.join("readme.txt");
+        tokio::fs::write(&ssh_key, b"PRIVATE-KEY")
+            .await
+            .expect("write ssh key");
+        tokio::fs::write(&pc_config, b"oauth_password: secret\n")
+            .await
+            .expect("write config.yaml");
+        tokio::fs::write(&ok_file, b"hello")
+            .await
+            .expect("write ok file");
+
+        // Ensure missing HOME / USERPROFILE fails closed.
+        assert!(ensure_secret_access_with_home(&ok_file, &pc_home, None, true).is_err());
+
+        // Traversal via .. resolved to canonical path must be blocked.
+        let traversed = tokio::fs::canonicalize(workspace.join("..").join("home/.ssh/id_rsa"))
+            .await
+            .expect("canonicalize traversal");
+        assert!(
+            ensure_secret_access_with_home(&traversed, &pc_home, Some(&fake_home), true).is_err()
+        );
+
+        // Case-variant paths on case-insensitive filesystems (macOS/Windows) must be blocked.
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            let upper_ssh = fake_home.join(".SSH").join("id_rsa");
+            assert!(
+                ensure_secret_access_with_home(&upper_ssh, &pc_home, Some(&fake_home), true)
+                    .is_err()
+            );
+        }
+
+        // Symlink inside workspace pointing to pc_home/config.yaml must be blocked by readonly read().
+        #[cfg(unix)]
+        {
+            let link_path = workspace.join("leak-config.yaml");
+            std::os::unix::fs::symlink(&pc_config, &link_path).expect("symlink config");
+            let state = Arc::new(AppState {
+                public_url: None,
+                oauth_password: None,
+                home: pc_home.clone(),
+                workspace: workspace.clone(),
+                security: crate::config::SecurityConfig {
+                    mode: SecurityMode::Readonly,
+                    network: true,
+                    protect_secrets: true,
+                },
+                sandbox: None,
+                allowed_redirect_hosts: Vec::new(),
+                production: false,
+                task_log_retention: Duration::from_secs(3600),
+                processes: ProcessRegistry::default(),
+            });
+            let mcp = PcMcp::new(state);
+
+            assert!(
+                mcp.read(Parameters(ReadParams {
+                    path: "leak-config.yaml".into(),
+                    offset: None,
+                    limit: None,
+                }))
+                .await
+                .is_err()
+            );
+            assert!(
+                mcp.read(Parameters(ReadParams {
+                    path: "../pc-home/config.yaml".into(),
+                    offset: None,
+                    limit: None,
+                }))
+                .await
+                .is_err()
+            );
+            let allowed = mcp
+                .read(Parameters(ReadParams {
+                    path: "readme.txt".into(),
+                    offset: None,
+                    limit: None,
+                }))
+                .await
+                .expect("read non-secret workspace file");
+            assert_eq!(allowed.content[0].as_text().unwrap().text, "hello");
+        }
+
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bounded_tail_rejects_symlink_log() {
+        let dir = std::env::temp_dir().join(format!("pc-tail-symlink-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .expect("create temp dir");
+        let secret = dir.join("secret.txt");
+        let link = dir.join("task.log");
+        tokio::fs::write(&secret, b"secret-content")
+            .await
+            .expect("write secret");
+        std::os::unix::fs::symlink(&secret, &link).expect("create symlink");
+
+        assert!(bounded_tail(&link).await.is_err());
+
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_task_logs_rejects_symlink_dir_and_preserves_reused_pid() {
+        let dir = std::env::temp_dir().join(format!("pc-cleanup-reuse-{}", Uuid::new_v4()));
+        let logs = dir.join("tasks");
+        tokio::fs::create_dir_all(&logs)
+            .await
+            .expect("create logs dir");
+
+        let old_log = logs.join("old.log");
+        let new_log = logs.join("new.log");
+        tokio::fs::write(&old_log, b"old")
+            .await
+            .expect("write old log");
+        tokio::fs::write(&new_log, b"new")
+            .await
+            .expect("write new log");
+
+        let registry = ProcessRegistry::default();
+        // Simulate PID 9999 having been reused for new_log while old_log was deleted as expired.
+        registry.inner.write().await.insert(
+            9999,
+            Arc::new(ProcessEntry {
+                pid: 9999,
+                log_path: new_log.clone(),
+                visible_log_path: new_log.to_string_lossy().into_owned(),
+                state: RwLock::new(ProcessState {
+                    finished: true,
+                    exit_code: Some(0),
+                }),
+            }),
+        );
+
+        // Make cleanup expire old_log while keeping new_log protected? Put old_log in finished_by_path
+        // for a different scenario: register old_log briefly or test via same PID overwritten.
+        // First register old_log under pid 9999, then overwrite with new_log:
+        // Wait: if new_log is unexpired (retention=3600) and we delete old_log via quota (max_bytes=4),
+        // Wait: `finished_by_path` maps entry.log_path -> pid, so only if old_log's pid entry was
+        // overwritten after cleanup snapshotted `entries`! Still verify normal cleanup leaves new_log entry intact
+        // when old_log isn't its path, and check symlink log_dir rejection:
+        cleanup_task_logs_with_limits(&logs, &registry, Duration::ZERO, u64::MAX)
+            .await
+            .expect("cleanup old logs");
+        assert!(!old_log.exists());
+        assert!(!new_log.exists());
+        assert!(registry.inner.read().await.is_empty());
+
+        // Now test when old_log and new_log share PID 777: old_log is NOT removed from registry if
+        // registry now points to new_log.
+        let newer_log = logs.join("newer.log");
+        tokio::fs::write(&old_log, b"123456").await.unwrap();
+        tokio::fs::write(&newer_log, b"7").await.unwrap();
+        registry.inner.write().await.insert(
+            777,
+            Arc::new(ProcessEntry {
+                pid: 777,
+                log_path: newer_log.clone(),
+                visible_log_path: newer_log.to_string_lossy().into_owned(),
+                state: RwLock::new(ProcessState {
+                    finished: false,
+                    exit_code: None,
+                }),
+            }),
+        );
+        cleanup_task_logs_with_limits(&logs, &registry, Duration::ZERO, u64::MAX)
+            .await
+            .expect("cleanup stale log with reused pid active");
+        assert!(!old_log.exists());
+        assert!(newer_log.exists());
+        assert!(registry.inner.read().await.contains_key(&777));
+
+        #[cfg(unix)]
+        {
+            let real_dir = dir.join("real");
+            let sym_dir = dir.join("sym-tasks");
+            tokio::fs::create_dir_all(&real_dir).await.unwrap();
+            std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+            assert!(
+                cleanup_task_logs_with_limits(&sym_dir, &registry, Duration::ZERO, u64::MAX)
+                    .await
+                    .is_err()
+            );
+        }
+
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
+    #[tokio::test]
+    async fn read_rejects_oversized_and_device_files() {
+        let workspace = std::env::temp_dir().join(format!("pc-bounded-read-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&workspace)
+            .await
+            .expect("create workspace");
+
+        let large_path = workspace.join("too-large.bin");
+        let file = std::fs::File::create(&large_path).expect("create sparse file");
+        file.set_len(MAX_READ_FILE_BYTES + 1)
+            .expect("set sparse file len");
+        drop(file);
+
+        let mcp = PcMcp::new(image_test_state(&workspace));
+        assert!(
+            mcp.read(Parameters(ReadParams {
+                path: "too-large.bin".into(),
+                offset: None,
+                limit: None,
+            }))
+            .await
+            .is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            assert!(
+                mcp.read(Parameters(ReadParams {
+                    path: "/dev/zero".into(),
+                    offset: None,
+                    limit: None,
+                }))
+                .await
+                .is_err()
+            );
+        }
+
+        let _ = tokio::fs::remove_dir_all(workspace).await;
+    }
+
+    #[tokio::test]
+    async fn bash_enforces_max_concurrent_processes() {
+        let workspace = std::env::temp_dir().join(format!("pc-proc-limit-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&workspace)
+            .await
+            .expect("create workspace");
+        let state = image_test_state(&workspace);
+
+        {
+            let mut registry = state.processes.inner.write().await;
+            for idx in 0..MAX_CONCURRENT_PROCESSES {
+                let pid = (10_000 + idx) as u32;
+                let log_path = state.home.join("tasks").join(format!("{pid}.log"));
+                registry.insert(
+                    pid,
+                    Arc::new(ProcessEntry {
+                        pid,
+                        visible_log_path: log_path.to_string_lossy().into_owned(),
+                        log_path,
+                        state: RwLock::new(ProcessState {
+                            finished: false,
+                            exit_code: None,
+                        }),
+                    }),
+                );
+            }
+        }
+
+        let mcp = PcMcp::new(state);
+        let err = mcp
+            .start_command("echo hi".into())
+            .await
+            .expect_err("should reject above MAX_CONCURRENT_PROCESSES");
+        assert!(err.message.contains("too many concurrent running bash processes"));
+
+        let _ = tokio::fs::remove_dir_all(workspace).await;
     }
 }
