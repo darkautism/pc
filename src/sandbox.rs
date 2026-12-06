@@ -150,6 +150,10 @@ impl SafeSandbox {
     }
 
     pub fn command(&self, program: &str) -> anyhow::Result<Command> {
+        self.command_in(program, &self.workspace)
+    }
+
+    pub fn command_in(&self, program: &str, working_dir: &Path) -> anyhow::Result<Command> {
         let mut read_write = vec![
             self.workspace.clone(),
             self.temp_dir.clone(),
@@ -170,14 +174,14 @@ impl SafeSandbox {
         let spec = SandboxSpec {
             read_only: self.read_only.clone(),
             read_write,
-            working_dir: self.workspace.clone(),
+            working_dir: working_dir.to_path_buf(),
             namespace_root_base: self.namespace_root_base.clone(),
             network: self.network,
         };
 
         let mut command = Command::new(std::env::current_exe().context("resolve pc executable")?);
         command.arg(EXEC_ARG).arg(program);
-        command.current_dir(&self.workspace);
+        command.current_dir(working_dir);
         command.stdin(Stdio::piped());
         command.stdout(Stdio::piped());
         command.stderr(Stdio::piped());
@@ -208,8 +212,8 @@ impl SafeSandbox {
         Ok(command)
     }
 
-    pub fn bash_command(&self, command: &str) -> anyhow::Result<Command> {
-        let mut child = self.command("/bin/bash")?;
+    pub fn bash_command_in(&self, command: &str, working_dir: &Path) -> anyhow::Result<Command> {
+        let mut child = self.command_in("/bin/bash", working_dir)?;
         child.arg("-lc").arg(command);
         Ok(child)
     }

@@ -1,5 +1,5 @@
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -9,7 +9,7 @@ use anyhow::{Context, ensure};
 use axum::{
     Router,
     body::{Body, to_bytes},
-    extract::{DefaultBodyLimit, Request},
+    extract::{ConnectInfo, DefaultBodyLimit, Request},
     http::header,
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -23,6 +23,7 @@ use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 use url::Url;
 
+mod codemode;
 mod config;
 mod sandbox;
 mod service;
@@ -292,7 +293,11 @@ async fn async_main() -> anyhow::Result<()> {
         git_sha = env!("PC_BUILD_GIT_SHA"),
         "pc listening"
     );
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -369,9 +374,51 @@ async fn normalize_chatgpt_action_scan(request: Request, next: Next) -> Response
         .await
 }
 
+fn is_trusted_proxy_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn extract_client_ip(peer_ip: Option<IpAddr>, xff: Option<&str>) -> String {
+    let trust_xff = peer_ip.is_some_and(is_trusted_proxy_ip);
+    if trust_xff
+        && let Some(forwarded) = xff
+        && let Some(ip) = forwarded
+            .rsplit(',')
+            .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+            .next()
+    {
+        return ip.to_string();
+    }
+    peer_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "-".to_string())
+}
+
 async fn log_http_request(request: Request, next: Next) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_string();
+    let peer_ip = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip());
+    let xff_raw = request
+        .headers()
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim().chars().take(128).collect::<String>())
+        .filter(|value| !value.is_empty());
+    let client_ip = extract_client_ip(peer_ip, xff_raw.as_deref());
+    let peer = peer_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let xff = xff_raw.as_deref().unwrap_or("-").to_string();
     let mcp_method = request
         .headers()
         .get("mcp-method")
@@ -389,6 +436,9 @@ async fn log_http_request(request: Request, next: Next) -> Response {
     info!(
         method = %method,
         path = %path,
+        client_ip = %client_ip,
+        peer_ip = %peer,
+        xff = %xff,
         mcp_method = %mcp_method,
         protocol_version = %protocol_version,
         "http request"
@@ -397,6 +447,9 @@ async fn log_http_request(request: Request, next: Next) -> Response {
     info!(
         method = %method,
         path = %path,
+        client_ip = %client_ip,
+        peer_ip = %peer,
+        xff = %xff,
         mcp_method = %mcp_method,
         protocol_version = %protocol_version,
         status = %response.status(),
@@ -555,6 +608,27 @@ mod tests {
     }
 
     #[test]
+    fn client_ip_trusts_rightmost_xff_only_from_local_or_private_proxy() {
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let lan: IpAddr = "192.168.1.10".parse().unwrap();
+        let public: IpAddr = "203.0.113.5".parse().unwrap();
+
+        assert_eq!(
+            extract_client_ip(Some(loopback), Some("1.2.3.4, 198.51.100.9")),
+            "198.51.100.9"
+        );
+        assert_eq!(
+            extract_client_ip(Some(lan), Some("198.51.100.7")),
+            "198.51.100.7"
+        );
+        assert_eq!(
+            extract_client_ip(Some(public), Some("1.2.3.4")),
+            "203.0.113.5"
+        );
+        assert_eq!(extract_client_ip(Some(loopback), None), "127.0.0.1");
+    }
+
+    #[test]
     fn mcp_transport_uses_modern_stateless_discovery() {
         let config = mcp_http_config(None).expect("MCP HTTP config");
         assert!(!config.legacy_session_mode);
@@ -657,7 +731,7 @@ mod tests {
                 .contains("content-type: text/event-stream"),
             "tools/list must use MCPX-compatible SSE response mode: {list_response}"
         );
-        for tool in ["read", "write", "edit", "bash"] {
+        for tool in ["read", "write", "edit", "bash", "code"] {
             assert!(
                 list_response.contains(&format!(r#""name":"{tool}""#)),
                 "tools/list missing {tool}: {list_response}"

@@ -4,22 +4,34 @@ A deliberately small remote coding MCP server.
 
 ## Tools
 
-Exactly four tools are exposed:
+Five tools are exposed:
 
-- `read { path, offset?, limit? }`
+- `read { path, offset?, limit?, tail?, line_numbers? }`
 - `write { path, content }`
 - `edit { path, edits: [{ oldText, newText }] }`
-- `bash { command }` or `bash { pid }`
+- `bash { command, cwd?, timeout_secs? }` or `bash { pid, timeout_secs?, kill? }`
+- `code { script, timeout_secs? }`
 
-The first three follow Pi's coding-tool shape. `bash` intentionally does not.
+The first three follow Pi's coding-tool shape and remain directly exposed alongside `bash` and `code` for compatibility with all agents (and multimodal image reads via `read`).
 
-## The 10-second bash rule
+## The bash timeout & detach rule
 
-`bash({ command })` waits synchronously for at most 10 seconds.
+`bash({ command, timeout_secs? })` waits synchronously for up to `timeout_secs` seconds (default `10`, max `60`). Setting `timeout_secs: 0` detaches immediately.
 
-If the command is still running after 10 seconds, pc does **not** kill it. It returns the OS PID, bounded current output, `full_output_path`, and asks the caller to continue independent work before attaching later.
+If the command is still running after `timeout_secs`, pc does **not** kill it. It returns the OS PID, bounded current output, `full_output_path`, and asks the caller to continue independent work before attaching later.
 
-`bash({ pid })` attaches to that same process and also waits for at most 10 seconds. stdout and stderr are combined into a log file from process start. Tool-visible output is limited to the last 2000 lines or 50 KiB; the complete log remains readable with `read` or normal shell tools.
+`bash({ pid, timeout_secs? })` attaches to that same process. When `timeout_secs` is omitted (or `0`), it returns an immediate snapshot; when `timeout_secs` is set (up to `60`), it waits up to that duration and wakes immediately as soon as the process exits. stdout and stderr are combined into a log file from process start. Tool-visible output is limited to the last 2000 lines or 50 KiB; the complete log remains readable with `read` or normal shell tools.
+
+## Codemode (`code`)
+
+`code({ script, timeout_secs? })` executes an async JavaScript body inside an embedded QuickJS sandbox (64 MiB memory limit; default timeout `30`s, max `60`s). The sandbox has no direct Node, filesystem, or network APIs—instead it exposes `console.log`/`info`/`warn`/`error` and a `tools` object backed by pc's own security-checked tools:
+
+- `await tools.read({ path, offset?, limit? })`
+- `await tools.write({ path, content })`
+- `await tools.edit({ path, edits })`
+- `await tools.bash({ command?, pid?, timeout_secs? })`
+
+This lets capable agents batch multi-file reads, edits, filtering, and shell checks into a single tool call while keeping the four direct tools available.
 
 `bash` is a non-interactive shell tool: it uses Bash on Unix and `cmd.exe` on Windows. Pipes and redirection follow the native shell; PTY/curses programs and interactive REPLs are not supported.
 

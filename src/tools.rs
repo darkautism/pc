@@ -26,7 +26,7 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt},
-    sync::RwLock,
+    sync::{Mutex, Notify, RwLock, oneshot},
 };
 use tracing::warn;
 use uuid::Uuid;
@@ -39,7 +39,8 @@ const MAX_IMAGE_PREVIEW_EDGE: u32 = 2048;
 const IMAGE_PREVIEW_JPEG_QUALITY: u8 = 85;
 const MAX_OUTPUT_LINES: usize = 2000;
 const MAX_TAIL_READ_BYTES: u64 = 128 * 1024;
-const SYNC_WAIT: Duration = Duration::from_secs(2);
+const DEFAULT_BASH_TIMEOUT_SECS: u64 = 10;
+const MAX_BASH_TIMEOUT_SECS: u64 = 60;
 const TASK_LOG_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_LOG_DIR_BYTES: u64 = 256 * 1024 * 1024;
 const PC_PROTOCOL_VERSIONS: &[ProtocolVersion] = &[
@@ -87,6 +88,8 @@ struct ProcessEntry {
     log_path: PathBuf,
     visible_log_path: String,
     state: RwLock<ProcessState>,
+    finished_notify: Notify,
+    kill_tx: Mutex<Option<oneshot::Sender<()>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -107,6 +110,8 @@ pub struct ReadParams {
     pub path: String,
     pub offset: Option<usize>,
     pub limit: Option<usize>,
+    pub tail: Option<usize>,
+    pub line_numbers: Option<bool>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -151,7 +156,7 @@ pub struct WriteParams {
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
-struct WriteOutput {
+pub(crate) struct WriteOutput {
     path: String,
     bytes: usize,
 }
@@ -172,7 +177,7 @@ pub struct EditParams {
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
-struct EditOutput {
+pub(crate) struct EditOutput {
     path: String,
     edits_applied: usize,
     bytes: usize,
@@ -182,10 +187,13 @@ struct EditOutput {
 pub struct BashParams {
     pub command: Option<String>,
     pub pid: Option<u32>,
+    pub cwd: Option<String>,
+    pub timeout_secs: Option<u64>,
+    pub kill: Option<bool>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
-struct BashResult {
+pub(crate) struct BashResult {
     status: &'static str,
     pid: u32,
     exit_code: Option<i32>,
@@ -193,6 +201,20 @@ struct BashResult {
     full_output_path: Option<String>,
     truncated: bool,
     instruction: Option<&'static str>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CodeParams {
+    pub script: String,
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct CodeResult {
+    value: serde_json::Value,
+    logs: Vec<String>,
+    truncated: bool,
 }
 
 #[tool_router]
@@ -207,7 +229,7 @@ impl PcMcp {
     #[tool(
         name = "read",
         title = "Read file",
-        description = "Read UTF-8 text or images. Text: 2000 lines/50KB max. Images: embedded preview, 2048px max edge; original unchanged.",
+        description = "Read UTF-8 text or images. Text: 2000 lines/50KB max; supports offset/limit, tail (last N lines), and line_numbers. Images: embedded preview, 2048px max edge.",
         output_schema = rmcp::handler::server::tool::schema_for_type::<ReadOutput>(),
         annotations(
             read_only_hint = true,
@@ -292,31 +314,13 @@ impl PcMcp {
         let text = String::from_utf8(bytes)
             .map_err(|_| tool_error(format!("{} is not a UTF-8 text file", input.path)))?;
 
-        let lines: Vec<&str> = text.lines().collect();
-        let start = input.offset.unwrap_or(1).saturating_sub(1).min(lines.len());
-        let end = input
-            .limit
-            .map(|limit| start.saturating_add(limit).min(lines.len()))
-            .unwrap_or(lines.len());
-        let selected = &lines[start..end];
-
-        let mut output = String::new();
-        let mut output_lines = 0usize;
-        let mut truncated = false;
-        for line in selected {
-            let needed = line.len() + usize::from(!output.is_empty());
-            if output_lines >= MAX_OUTPUT_LINES
-                || output.len().saturating_add(needed) > MAX_OUTPUT_BYTES
-            {
-                truncated = true;
-                break;
-            }
-            if !output.is_empty() {
-                output.push('\n');
-            }
-            output.push_str(line);
-            output_lines += 1;
-        }
+        let (mut output, start, output_lines, truncated) = format_text_slice(
+            &text,
+            input.offset,
+            input.limit,
+            input.tail,
+            input.line_numbers.unwrap_or(false),
+        );
 
         if truncated {
             let next = start + output_lines + 1;
@@ -353,6 +357,136 @@ impl PcMcp {
         &self,
         Parameters(input): Parameters<WriteParams>,
     ) -> Result<CallToolResult, McpError> {
+        let output = self.write_internal(input).await?;
+        structured_text_result(format!("Successfully wrote to {}", output.path), &output)
+    }
+
+    #[tool(
+        name = "edit",
+        title = "Edit file",
+        description = "Exact replacements; each oldText must match once and edits may not overlap.",
+        output_schema = rmcp::handler::server::tool::schema_for_type::<EditOutput>(),
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn edit(
+        &self,
+        Parameters(input): Parameters<EditParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let output = self.edit_internal(input).await?;
+        structured_text_result(
+            format!(
+                "Successfully applied {} edit(s) to {}",
+                output.edits_applied, output.path
+            ),
+            &output,
+        )
+    }
+
+    #[tool(
+        name = "bash",
+        title = "Run shell command",
+        description = "Run command (optional cwd) or attach/kill pid. Waits up to timeout_secs (default 10s for command, 0s for pid; max 60s) before detaching without killing. Output <=2000 lines/50KB.",
+        output_schema = rmcp::handler::server::tool::schema_for_type::<BashResult>(),
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn bash(
+        &self,
+        Parameters(input): Parameters<BashParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let result = self.bash_internal(input).await?;
+        bash_result(result)
+    }
+
+    #[tool(
+        name = "code",
+        title = "Run JS codemode script",
+        description = "Run async JS in QuickJS sandbox with tools.read/write/edit/bash and console.log to batch multi-step work in one call. timeout_secs: default 30, max 60.",
+        output_schema = rmcp::handler::server::tool::schema_for_type::<CodeResult>(),
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn code(
+        &self,
+        Parameters(input): Parameters<CodeParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let execution =
+            crate::codemode::run_script(self.clone(), &input.script, input.timeout_secs).await?;
+        code_result(execution.value, execution.logs)
+    }
+
+    pub(crate) async fn read_for_code(
+        &self,
+        input: ReadParams,
+    ) -> Result<serde_json::Value, McpError> {
+        let path = resolve_path(&self.state.workspace, &input.path);
+        let bytes = match self.state.security.mode {
+            SecurityMode::Safe => self
+                .state
+                .sandbox
+                .as_ref()
+                .ok_or_else(|| tool_error("safe sandbox is not running"))?
+                .read_file(&input.path)
+                .await
+                .map_err(|e| tool_error(e.to_string()))?,
+            SecurityMode::Full => tokio::fs::read(&path)
+                .await
+                .map_err(|e| tool_error(format!("read {}: {e}", input.path)))?,
+            SecurityMode::Readonly => {
+                ensure_secret_access(&path, self.state.security.protect_secrets)?;
+                tokio::fs::read(&path)
+                    .await
+                    .map_err(|e| tool_error(format!("read {}: {e}", input.path)))?
+            }
+        };
+        let total_bytes = bytes.len();
+        if let Some(mime_type) = image_mime_type(&bytes) {
+            return Ok(serde_json::json!({
+                "path": input.path,
+                "mimeType": mime_type,
+                "bytes": total_bytes,
+                "note": "image binary omitted in codemode; call read tool directly to inspect image"
+            }));
+        }
+
+        let text = String::from_utf8(bytes)
+            .map_err(|_| tool_error(format!("{} is not a UTF-8 text file", input.path)))?;
+
+        let (output, start, output_lines, truncated) = format_text_slice(
+            &text,
+            input.offset,
+            input.limit,
+            input.tail,
+            input.line_numbers.unwrap_or(false),
+        );
+
+        Ok(serde_json::json!({
+            "path": input.path,
+            "text": output,
+            "bytes": total_bytes,
+            "lines": output_lines,
+            "truncated": truncated,
+            "nextOffset": truncated.then_some(start + output_lines + 1),
+        }))
+    }
+
+    pub(crate) async fn write_internal(
+        &self,
+        input: WriteParams,
+    ) -> Result<WriteOutput, McpError> {
         if self.state.security.mode == SecurityMode::Readonly {
             return Err(tool_error("write is disabled in readonly mode"));
         }
@@ -379,29 +513,13 @@ impl PcMcp {
             }
             SecurityMode::Readonly => unreachable!(),
         }
-        let output = WriteOutput {
-            path: input.path.clone(),
+        Ok(WriteOutput {
+            path: input.path,
             bytes,
-        };
-        structured_text_result(format!("Successfully wrote to {}", input.path), &output)
+        })
     }
 
-    #[tool(
-        name = "edit",
-        title = "Edit file",
-        description = "Exact replacements; each oldText must match once and edits may not overlap.",
-        output_schema = rmcp::handler::server::tool::schema_for_type::<EditOutput>(),
-        annotations(
-            read_only_hint = false,
-            destructive_hint = true,
-            idempotent_hint = false,
-            open_world_hint = false
-        )
-    )]
-    async fn edit(
-        &self,
-        Parameters(input): Parameters<EditParams>,
-    ) -> Result<CallToolResult, McpError> {
+    pub(crate) async fn edit_internal(&self, input: EditParams) -> Result<EditOutput, McpError> {
         if self.state.security.mode == SecurityMode::Readonly {
             return Err(tool_error("edit is disabled in readonly mode"));
         }
@@ -435,10 +553,25 @@ impl PcMcp {
             }
             let matches: Vec<(usize, &str)> = original.match_indices(&edit.old_text).collect();
             if matches.len() != 1 {
-                return Err(tool_error(format!(
-                    "edits[].oldText must match exactly once; matched {} times",
-                    matches.len()
-                )));
+                if matches.len() > 1 {
+                    let line_list: Vec<String> = matches
+                        .iter()
+                        .take(10)
+                        .map(|(idx, _)| {
+                            (original[..*idx].bytes().filter(|&b| b == b'\n').count() + 1)
+                                .to_string()
+                        })
+                        .collect();
+                    let suffix = if matches.len() > 10 { ", ..." } else { "" };
+                    return Err(tool_error(format!(
+                        "edits[].oldText must match exactly once; matched {} times (at lines {}{suffix})",
+                        matches.len(),
+                        line_list.join(", ")
+                    )));
+                }
+                return Err(tool_error(
+                    "edits[].oldText must match exactly once; matched 0 times",
+                ));
             }
             let start = matches[0].0;
             let end = start + edit.old_text.len();
@@ -474,48 +607,45 @@ impl PcMcp {
                 .map_err(|e| tool_error(format!("write {}: {e}", input.path)))?,
             SecurityMode::Readonly => unreachable!(),
         }
-        let output = EditOutput {
-            path: input.path.clone(),
+        Ok(EditOutput {
+            path: input.path,
             edits_applied: input.edits.len(),
             bytes: updated_bytes,
-        };
-        structured_text_result(
-            format!(
-                "Successfully applied {} edit(s) to {}",
-                input.edits.len(),
-                input.path
-            ),
-            &output,
-        )
+        })
     }
 
-    #[tool(
-        name = "bash",
-        title = "Run shell command",
-        description = "Run command or attach pid. Wait <=2s; long jobs continue. Attach is immediate. Output <=2000 lines/50KB; full log path returned.",
-        output_schema = rmcp::handler::server::tool::schema_for_type::<BashResult>(),
-        annotations(
-            read_only_hint = false,
-            destructive_hint = true,
-            idempotent_hint = false,
-            open_world_hint = true
-        )
-    )]
-    async fn bash(
-        &self,
-        Parameters(input): Parameters<BashParams>,
-    ) -> Result<CallToolResult, McpError> {
+    pub(crate) async fn bash_internal(&self, input: BashParams) -> Result<BashResult, McpError> {
         if self.state.security.mode == SecurityMode::Readonly {
             return Err(tool_error("bash is disabled in readonly mode"));
         }
         match (input.command, input.pid) {
-            (Some(command), None) => self.start_command(command).await,
-            (None, Some(pid)) => self.attach_process(pid).await,
+            (Some(command), None) => {
+                self.start_command_raw(command, input.cwd, input.timeout_secs)
+                    .await
+            }
+            (None, Some(pid)) => {
+                self.attach_process_raw(pid, input.timeout_secs, input.kill.unwrap_or(false))
+                    .await
+            }
             _ => Err(tool_error("provide exactly one of command or pid")),
         }
     }
 
-    async fn start_command(&self, command: String) -> Result<CallToolResult, McpError> {
+    async fn start_command_raw(
+        &self,
+        command: String,
+        cwd: Option<String>,
+        timeout_secs: Option<u64>,
+    ) -> Result<BashResult, McpError> {
+        let working_dir = match cwd.as_deref() {
+            Some(dir) => resolve_path(&self.state.workspace, dir),
+            None => self.state.workspace.clone(),
+        };
+        let wait = Duration::from_secs(
+            timeout_secs
+                .unwrap_or(DEFAULT_BASH_TIMEOUT_SECS)
+                .min(MAX_BASH_TIMEOUT_SECS),
+        );
         let log_dir = task_log_dir(&self.state);
         let visible_log_dir = log_dir.clone();
         tokio::fs::create_dir_all(&log_dir)
@@ -545,10 +675,10 @@ impl PcMcp {
 
         let mut child = if let Some(sandbox) = self.state.sandbox.as_ref() {
             sandbox
-                .bash_command(&command)
+                .bash_command_in(&command, &working_dir)
                 .map_err(|e| tool_error(format!("prepare sandbox shell: {e}")))?
         } else {
-            native_shell_command(&command, &self.state.workspace)
+            native_shell_command(&command, &working_dir)
         };
         let mut child = child
             .stdin(Stdio::null())
@@ -560,6 +690,7 @@ impl PcMcp {
         let pid = child
             .id()
             .ok_or_else(|| tool_error("spawned bash has no pid"))?;
+        let (kill_tx, kill_rx) = oneshot::channel();
         let entry = Arc::new(ProcessEntry {
             pid,
             log_path,
@@ -568,6 +699,8 @@ impl PcMcp {
                 finished: false,
                 exit_code: None,
             }),
+            finished_notify: Notify::new(),
+            kill_tx: Mutex::new(Some(kill_tx)),
         });
         self.state
             .processes
@@ -576,24 +709,31 @@ impl PcMcp {
             .await
             .insert(pid, entry.clone());
 
-        match tokio::time::timeout(SYNC_WAIT, child.wait()).await {
+        if wait.is_zero() {
+            spawn_background_wait(child, entry.clone(), kill_rx);
+            return self.process_result_raw(&entry).await;
+        }
+
+        match tokio::time::timeout(wait, child.wait()).await {
             Ok(waited) => {
                 let status = waited.map_err(|e| tool_error(format!("wait for bash: {e}")))?;
+                let _ = entry.kill_tx.lock().await.take();
                 finish_entry(&entry, status.code()).await;
-                self.process_result(&entry).await
+                self.process_result_raw(&entry).await
             }
             Err(_) => {
-                let background = entry.clone();
-                tokio::spawn(async move {
-                    let code = child.wait().await.ok().and_then(|status| status.code());
-                    finish_entry(&background, code).await;
-                });
-                self.process_result(&entry).await
+                spawn_background_wait(child, entry.clone(), kill_rx);
+                self.process_result_raw(&entry).await
             }
         }
     }
 
-    async fn attach_process(&self, pid: u32) -> Result<CallToolResult, McpError> {
+    async fn attach_process_raw(
+        &self,
+        pid: u32,
+        timeout_secs: Option<u64>,
+        kill: bool,
+    ) -> Result<BashResult, McpError> {
         let entry = self
             .state
             .processes
@@ -604,16 +744,36 @@ impl PcMcp {
             .cloned()
             .ok_or_else(|| tool_error(format!("unknown pid {pid}")))?;
 
-        self.process_result(&entry).await
+        if kill {
+            let notified = entry.finished_notify.notified();
+            if let Some(tx) = entry.kill_tx.lock().await.take() {
+                let _ = tx.send(());
+            }
+            let wait = Duration::from_secs(timeout_secs.unwrap_or(5).min(MAX_BASH_TIMEOUT_SECS));
+            if !entry.state.read().await.finished && !wait.is_zero() {
+                let _ = tokio::time::timeout(wait, notified).await;
+            }
+            return self.process_result_raw(&entry).await;
+        }
+
+        let wait = Duration::from_secs(timeout_secs.unwrap_or(0).min(MAX_BASH_TIMEOUT_SECS));
+        if !wait.is_zero() {
+            let notified = entry.finished_notify.notified();
+            if !entry.state.read().await.finished {
+                let _ = tokio::time::timeout(wait, notified).await;
+            }
+        }
+
+        self.process_result_raw(&entry).await
     }
 
-    async fn process_result(&self, entry: &Arc<ProcessEntry>) -> Result<CallToolResult, McpError> {
+    async fn process_result_raw(&self, entry: &Arc<ProcessEntry>) -> Result<BashResult, McpError> {
         let state = *entry.state.read().await;
         let (output, truncated) = bounded_tail(&entry.log_path).await?;
         let full_path = entry.visible_log_path.clone();
 
         if !state.finished {
-            let result = BashResult {
+            return Ok(BashResult {
                 status: "running",
                 pid: entry.pid,
                 exit_code: None,
@@ -621,11 +781,10 @@ impl PcMcp {
                 full_output_path: Some(full_path),
                 truncated,
                 instruction: Some("Still running. Continue other work and attach this pid later."),
-            };
-            return bash_result(result);
+            });
         }
 
-        let result = BashResult {
+        Ok(BashResult {
             status: "exited",
             pid: entry.pid,
             exit_code: state.exit_code,
@@ -633,9 +792,7 @@ impl PcMcp {
             full_output_path: Some(full_path),
             truncated,
             instruction: None,
-        };
-
-        bash_result(result)
+        })
     }
 }
 
@@ -654,7 +811,7 @@ impl ServerHandler for PcMcp {
         )
         .with_server_info(Implementation::new("pc", env!("CARGO_PKG_VERSION")))
         .with_instructions(format!(
-            "Four tools: read/write/edit/bash. Security={:?}. Long bash commands detach after 2s; attach by pid.",
+            "Five tools: read/write/edit/bash/code. Security={:?}. bash waits up to timeout_secs (default 10s, max 60s) then detaches; attach by pid. code runs async JS with tools.read/write/edit/bash to batch multi-step work.",
             self.state.security.mode
         ))
     }
@@ -709,11 +866,75 @@ impl ServerHandler for PcMcp {
     }
 }
 
+fn spawn_background_wait(
+    mut child: tokio::process::Child,
+    entry: Arc<ProcessEntry>,
+    kill_rx: oneshot::Receiver<()>,
+) {
+    tokio::spawn(async move {
+        let code = tokio::select! {
+            waited = child.wait() => waited.ok().and_then(|status| status.code()),
+            _ = kill_rx => {
+                let _ = child.kill().await;
+                child.wait().await.ok().and_then(|status| status.code())
+            }
+        };
+        let _ = entry.kill_tx.lock().await.take();
+        finish_entry(&entry, code).await;
+    });
+}
+
+fn format_text_slice(
+    text: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    tail: Option<usize>,
+    line_numbers: bool,
+) -> (String, usize, usize, bool) {
+    let lines: Vec<&str> = text.lines().collect();
+    let (start, end) = if let Some(tail_count) = tail {
+        let start = lines.len().saturating_sub(tail_count);
+        (start, lines.len())
+    } else {
+        let start = offset.unwrap_or(1).saturating_sub(1).min(lines.len());
+        let end = limit
+            .map(|limit| start.saturating_add(limit).min(lines.len()))
+            .unwrap_or(lines.len());
+        (start, end)
+    };
+    let selected = &lines[start..end];
+
+    let mut output = String::new();
+    let mut output_lines = 0usize;
+    let mut truncated = false;
+    for (idx, line) in selected.iter().enumerate() {
+        let formatted = if line_numbers {
+            Cow::Owned(format!("{}: {line}", start + idx + 1))
+        } else {
+            Cow::Borrowed(*line)
+        };
+        let needed = formatted.len() + usize::from(!output.is_empty());
+        if output_lines >= MAX_OUTPUT_LINES || output.len().saturating_add(needed) > MAX_OUTPUT_BYTES
+        {
+            truncated = true;
+            break;
+        }
+        if !output.is_empty() {
+            output.push('\n');
+        }
+        output.push_str(&formatted);
+        output_lines += 1;
+    }
+
+    (output, start, output_lines, truncated)
+}
+
 async fn finish_entry(entry: &Arc<ProcessEntry>, exit_code: Option<i32>) {
     let mut state = entry.state.write().await;
     state.finished = true;
     state.exit_code = exit_code;
     drop(state);
+    entry.finished_notify.notify_waiters();
 }
 
 #[cfg(windows)]
@@ -1025,7 +1246,7 @@ fn structured_text_result(
 }
 
 fn bash_result(value: BashResult) -> Result<CallToolResult, McpError> {
-    let summary = match value.exit_code {
+    let mut text = match value.exit_code {
         Some(code) => format!(
             "{} pid={} exit_code={} log={}",
             value.status,
@@ -1040,7 +1261,45 @@ fn bash_result(value: BashResult) -> Result<CallToolResult, McpError> {
             value.full_output_path.as_deref().unwrap_or("-")
         ),
     };
-    structured_text_result(summary, &value)
+    if let Some(instruction) = value.instruction {
+        text.push('\n');
+        text.push_str(instruction);
+    }
+    if !value.output.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(&value.output);
+    }
+    structured_text_result(text, &value)
+}
+
+fn code_result(value: serde_json::Value, logs: Vec<String>) -> Result<CallToolResult, McpError> {
+    let mut text = String::new();
+    if !logs.is_empty() {
+        text.push_str("[logs]\n");
+        text.push_str(&logs.join("\n"));
+        text.push_str("\n\n");
+    }
+    let rendered_value = serde_json::to_string_pretty(&value)
+        .unwrap_or_else(|_| value.to_string());
+    text.push_str(&rendered_value);
+
+    let mut truncated = false;
+    if text.len() > MAX_OUTPUT_BYTES {
+        let mut boundary = MAX_OUTPUT_BYTES;
+        while boundary > 0 && !text.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        text.truncate(boundary);
+        text.push_str("\n\n[Output truncated at 50KB.]");
+        truncated = true;
+    }
+
+    let structured = CodeResult {
+        value,
+        logs,
+        truncated,
+    };
+    structured_text_result(text, &structured)
 }
 
 fn tool_error(message: impl Into<String>) -> McpError {
@@ -1090,6 +1349,15 @@ mod tests {
         assert_eq!(bash.destructive_hint, Some(true));
         assert_eq!(bash.idempotent_hint, Some(false));
         assert_eq!(bash.open_world_hint, Some(true));
+
+        let code = PcMcp::code_tool_attr();
+        assert_eq!(code.title.as_deref(), Some("Run JS codemode script"));
+        let code = code.annotations.expect("code annotations");
+        assert_eq!(code.title, None);
+        assert_eq!(code.read_only_hint, Some(false));
+        assert_eq!(code.destructive_hint, Some(true));
+        assert_eq!(code.idempotent_hint, Some(false));
+        assert_eq!(code.open_world_hint, Some(true));
     }
 
     #[test]
@@ -1113,6 +1381,7 @@ mod tests {
             PcMcp::write_tool_attr(),
             PcMcp::edit_tool_attr(),
             PcMcp::bash_tool_attr(),
+            PcMcp::code_tool_attr(),
         ] {
             let input_json =
                 serde_json::to_string(&tool.input_schema).expect("serialize tool input schema");
@@ -1198,6 +1467,8 @@ mod tests {
                 path: "test.png".into(),
                 offset: None,
                 limit: None,
+                tail: None,
+                line_numbers: None,
             }))
             .await
             .expect("read image");
@@ -1266,6 +1537,8 @@ mod tests {
                 path: "large.png".into(),
                 offset: None,
                 limit: None,
+                tail: None,
+                line_numbers: None,
             }))
             .await
             .expect("read large image");
@@ -1317,7 +1590,7 @@ mod tests {
     }
 
     #[test]
-    fn bash_result_does_not_duplicate_full_output_in_text_content() {
+    fn bash_result_includes_bounded_output_in_text_content_and_structured_content() {
         let result = bash_result(BashResult {
             status: "exited",
             pid: 7,
@@ -1334,7 +1607,8 @@ mod tests {
             .expect("bash summary must be text")
             .text
             .clone();
-        assert!(!text.contains("very large output body"));
+        assert!(text.contains("exited pid=7 exit_code=0 log=/tmp/task.log"));
+        assert!(text.contains("very large output body"));
         assert_eq!(
             result.structured_content.as_ref().unwrap()["output"],
             "very large output body"
@@ -1392,6 +1666,8 @@ mod tests {
                     finished: false,
                     exit_code: None,
                 }),
+                finished_notify: Notify::new(),
+                kill_tx: Mutex::new(None),
             }),
         );
 
@@ -1451,12 +1727,18 @@ mod tests {
 
         let started = Instant::now();
         let first = mcp
-            .start_command(long_test_command().into())
+            .bash(Parameters(BashParams {
+                command: Some(long_test_command().into()),
+                pid: None,
+                cwd: None,
+                timeout_secs: Some(1),
+                kill: None,
+            }))
             .await
             .expect("long command should detach cleanly");
 
         assert!(
-            started.elapsed() < Duration::from_millis(3_500),
+            started.elapsed() < Duration::from_millis(2_500),
             "bash call waited too long before detaching"
         );
         assert_eq!(
@@ -1474,9 +1756,15 @@ mod tests {
 
         let attach_started = Instant::now();
         let attached = mcp
-            .attach_process(pid)
+            .bash(Parameters(BashParams {
+                command: None,
+                pid: Some(pid),
+                cwd: None,
+                timeout_secs: None,
+                kill: None,
+            }))
             .await
-            .expect("attach should return an immediate snapshot");
+            .expect("attach without timeout should return an immediate snapshot");
         assert!(
             attach_started.elapsed() < Duration::from_millis(750),
             "attach waited instead of returning immediately"
@@ -1486,14 +1774,31 @@ mod tests {
             "running"
         );
 
-        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        let wait_started = Instant::now();
         let finished = mcp
-            .attach_process(pid)
+            .bash(Parameters(BashParams {
+                command: None,
+                pid: Some(pid),
+                cwd: None,
+                timeout_secs: Some(10),
+                kill: None,
+            }))
             .await
-            .expect("finished process should remain attachable");
+            .expect("attach with timeout should wait until process exits");
+        assert!(
+            wait_started.elapsed() < Duration::from_secs(7),
+            "attach with timeout should wake immediately on exit"
+        );
         assert_eq!(
             finished.structured_content.as_ref().unwrap()["status"],
             "exited"
+        );
+        assert_eq!(
+            finished.structured_content.as_ref().unwrap()["output"]
+                .as_str()
+                .unwrap()
+                .trim(),
+            "done"
         );
 
         let final_state = *entry.state.read().await;
@@ -1504,6 +1809,251 @@ mod tests {
             .await
             .expect("read command log");
         assert_eq!(log.trim(), "done");
+
+        let _ = tokio::fs::remove_dir_all(workspace).await;
+    }
+
+    #[tokio::test]
+    async fn code_tool_batches_write_edit_read_and_bash() {
+        let workspace = std::env::temp_dir().join(format!("pc-code-test-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&workspace)
+            .await
+            .expect("create code test workspace");
+
+        let mcp = PcMcp::new(image_test_state(&workspace));
+        let script = r#"
+            await tools.write({ path: "hello.txt", content: "hello world\nline 2\n" });
+            await tools.edit({
+                path: "hello.txt",
+                edits: [{ oldText: "world", newText: "codemode" }],
+            });
+            const file = await tools.read({ path: "hello.txt" });
+            const sh = await tools.bash({ command: "echo ok", timeout_secs: 5 });
+            console.log("read bytes:", file.bytes);
+            return { text: file.text, exitCode: sh.exit_code, bashOut: sh.output.trim() };
+        "#;
+
+        let result = mcp
+            .code(Parameters(CodeParams {
+                script: script.to_string(),
+                timeout_secs: Some(10),
+            }))
+            .await
+            .expect("codemode script should succeed");
+
+        let structured = result
+            .structured_content
+            .as_ref()
+            .expect("code structured output");
+        assert_eq!(structured["value"]["text"], "hello codemode\nline 2");
+        assert_eq!(structured["value"]["exitCode"], 0);
+        assert_eq!(structured["value"]["bashOut"], "ok");
+        assert_eq!(structured["logs"][0], "read bytes: 22");
+
+        let text = result.content[0].as_text().expect("code text output").text.as_str();
+        assert!(text.contains("read bytes: 22"));
+        assert!(text.contains("hello codemode"));
+
+        let _ = tokio::fs::remove_dir_all(workspace).await;
+    }
+
+    #[tokio::test]
+    async fn code_tool_respects_readonly_mode() {
+        let workspace = std::env::temp_dir().join(format!("pc-code-ro-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&workspace)
+            .await
+            .expect("create readonly workspace");
+        tokio::fs::write(workspace.join("note.txt"), "safe")
+            .await
+            .expect("seed note");
+
+        let state = Arc::new(AppState {
+            public_url: None,
+            oauth_password: None,
+            workspace: workspace.clone(),
+            security: crate::config::SecurityConfig {
+                mode: SecurityMode::Readonly,
+                network: false,
+                protect_secrets: true,
+            },
+            sandbox: None,
+            allowed_redirect_hosts: Vec::new(),
+            production: false,
+            task_log_retention: Duration::from_secs(2 * 60 * 60),
+            processes: ProcessRegistry::default(),
+        });
+        let mcp = PcMcp::new(state);
+        let script = r#"
+            const readRes = await tools.read({ path: "note.txt" });
+            let writeErr = null;
+            try {
+                await tools.write({ path: "blocked.txt", content: "no" });
+            } catch (err) {
+                writeErr = err.message;
+            }
+            return { text: readRes.text, writeErr };
+        "#;
+
+        let result = mcp
+            .code(Parameters(CodeParams {
+                script: script.to_string(),
+                timeout_secs: Some(5),
+            }))
+            .await
+            .expect("readonly codemode read should succeed");
+
+        let structured = result.structured_content.as_ref().unwrap();
+        assert_eq!(structured["value"]["text"], "safe");
+        assert!(
+            structured["value"]["writeErr"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("readonly")
+        );
+
+        let _ = tokio::fs::remove_dir_all(workspace).await;
+    }
+
+    #[tokio::test]
+    async fn code_tool_enforces_timeout_on_infinite_loop() {
+        let workspace = std::env::temp_dir().join(format!("pc-code-timeout-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&workspace)
+            .await
+            .expect("create timeout workspace");
+
+        let mcp = PcMcp::new(image_test_state(&workspace));
+        let started = Instant::now();
+        let err = mcp
+            .code(Parameters(CodeParams {
+                script: "while (true) {}".to_string(),
+                timeout_secs: Some(1),
+            }))
+            .await
+            .expect_err("infinite loop should time out");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "interrupt handler should abort infinite loop promptly"
+        );
+        assert!(err.message.contains("timed out"));
+
+        let _ = tokio::fs::remove_dir_all(workspace).await;
+    }
+
+    #[tokio::test]
+    async fn read_supports_tail_and_line_numbers() {
+        let workspace = std::env::temp_dir().join(format!("pc-read-tail-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&workspace)
+            .await
+            .expect("create workspace");
+        tokio::fs::write(workspace.join("lines.txt"), "a\nb\nc\nd\ne\n")
+            .await
+            .expect("write lines");
+
+        let mcp = PcMcp::new(image_test_state(&workspace));
+        let res = mcp
+            .read(Parameters(ReadParams {
+                path: "lines.txt".into(),
+                offset: None,
+                limit: None,
+                tail: Some(2),
+                line_numbers: Some(true),
+            }))
+            .await
+            .expect("read tail with line numbers");
+        let text = res.content[0].as_text().unwrap().text.as_str();
+        assert_eq!(text, "4: d\n5: e");
+
+        let _ = tokio::fs::remove_dir_all(workspace).await;
+    }
+
+    #[tokio::test]
+    async fn edit_reports_line_numbers_on_multiple_matches() {
+        let workspace = std::env::temp_dir().join(format!("pc-edit-lines-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&workspace)
+            .await
+            .expect("create workspace");
+        tokio::fs::write(workspace.join("dup.txt"), "one\nfoo\ntwo\nfoo\nthree\nfoo\n")
+            .await
+            .expect("write dup");
+
+        let mcp = PcMcp::new(image_test_state(&workspace));
+        let err = mcp
+            .edit(Parameters(EditParams {
+                path: "dup.txt".into(),
+                edits: vec![ReplaceEdit {
+                    old_text: "foo".into(),
+                    new_text: "bar".into(),
+                }],
+            }))
+            .await
+            .expect_err("duplicate match should fail");
+        assert!(err.message.contains("matched 3 times (at lines 2, 4, 6)"));
+
+        let _ = tokio::fs::remove_dir_all(workspace).await;
+    }
+
+    #[tokio::test]
+    async fn bash_supports_cwd_and_kill() {
+        let workspace = std::env::temp_dir().join(format!("pc-bash-cwd-kill-{}", Uuid::new_v4()));
+        let sub = workspace.join("sub");
+        tokio::fs::create_dir_all(&sub)
+            .await
+            .expect("create sub dir");
+
+        let mcp = PcMcp::new(image_test_state(&workspace));
+        let pwd_cmd = if cfg!(windows) { "cd" } else { "pwd" };
+        let pwd = mcp
+            .bash(Parameters(BashParams {
+                command: Some(pwd_cmd.into()),
+                pid: None,
+                cwd: Some("sub".into()),
+                timeout_secs: Some(5),
+                kill: None,
+            }))
+            .await
+            .expect("run pwd in sub");
+        assert!(
+            pwd.structured_content.as_ref().unwrap()["output"]
+                .as_str()
+                .unwrap()
+                .trim()
+                .ends_with("sub")
+        );
+
+        let sleeper = if cfg!(windows) {
+            "ping -n 30 127.0.0.1 >NUL"
+        } else {
+            "sleep 30"
+        };
+        let running = mcp
+            .bash(Parameters(BashParams {
+                command: Some(sleeper.into()),
+                pid: None,
+                cwd: None,
+                timeout_secs: Some(0),
+                kill: None,
+            }))
+            .await
+            .expect("start background sleeper");
+        let pid = running.structured_content.as_ref().unwrap()["pid"]
+            .as_u64()
+            .unwrap() as u32;
+
+        let killed = mcp
+            .bash(Parameters(BashParams {
+                command: None,
+                pid: Some(pid),
+                cwd: None,
+                timeout_secs: Some(5),
+                kill: Some(true),
+            }))
+            .await
+            .expect("kill background sleeper");
+        assert_eq!(
+            killed.structured_content.as_ref().unwrap()["status"],
+            "exited"
+        );
 
         let _ = tokio::fs::remove_dir_all(workspace).await;
     }
