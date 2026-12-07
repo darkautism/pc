@@ -10,7 +10,7 @@ use rquickjs::{
 };
 use serde::Serialize;
 
-use crate::tools::{BashParams, EditParams, PcMcp, ReadParams, WriteParams};
+use crate::tools::{BashParams, EditParams, ExecParams, PcMcp, ReadParams, WriteParams};
 
 pub(crate) const DEFAULT_CODE_TIMEOUT_SECS: u64 = 30;
 pub(crate) const MAX_CODE_TIMEOUT_SECS: u64 = 60;
@@ -50,6 +50,7 @@ globalThis.tools = Object.freeze({
     write: __wrap("write"),
     edit: __wrap("edit"),
     bash: __wrap("bash"),
+    exec: __wrap("exec"),
     mcp: Object.freeze({
         servers: () => __wrap("mcp.servers")({}),
         list: (server) => __wrap("mcp.list")(server ? { server } : {}),
@@ -286,6 +287,17 @@ async fn dispatch_tool(mcp: &PcMcp, name: &str, args_json: &str) -> String {
                 })
                 .map_err(|e| e.message.to_string()),
             Err(e) => Err(format!("invalid bash params: {e}")),
+        },
+        "exec" => match serde_json::from_str::<ExecParams>(args_json) {
+            Ok(params) => mcp
+                .exec_internal(params)
+                .await
+                .and_then(|out| {
+                    serde_json::to_value(out)
+                        .map_err(|e| McpError::internal_error(e.to_string(), None))
+                })
+                .map_err(|e| e.message.to_string()),
+            Err(e) => Err(format!("invalid exec params: {e}")),
         },
         "mcp.servers" => Ok(mcp.mcp_servers_for_code().await),
         "mcp.list" => match serde_json::from_str::<serde_json::Value>(args_json) {

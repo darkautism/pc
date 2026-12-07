@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::OpenOptions,
     io::{Cursor, SeekFrom},
     path::{Path, PathBuf},
@@ -25,7 +25,7 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
-    io::{AsyncReadExt, AsyncSeekExt},
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
     sync::{Mutex, Notify, RwLock, oneshot},
 };
 use tracing::warn;
@@ -201,6 +201,27 @@ pub(crate) struct BashResult {
     full_output_path: Option<String>,
     truncated: bool,
     instruction: Option<&'static str>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ExecParams {
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    pub stdin: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct ExecResult {
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -410,7 +431,7 @@ impl PcMcp {
     #[tool(
         name = "code",
         title = "Run JS codemode script",
-        description = "Run async JS in QuickJS sandbox with tools.read/write/edit/bash, tools.mcp (servers/list/describe/call), and console.log to batch multi-step work in one call. timeout_secs: default 30, max 60.",
+        description = "Run async JS in QuickJS sandbox with tools.read/write/edit/bash/exec, tools.mcp (servers/list/describe/call), and console.log to batch multi-step work in one call. timeout_secs: default 30, max 60.",
         output_schema = rmcp::handler::server::tool::schema_for_type::<CodeResult>(),
         annotations(
             read_only_hint = false,
@@ -649,6 +670,102 @@ impl PcMcp {
             path: input.path,
             edits_applied: input.edits.len(),
             bytes: updated_bytes,
+        })
+    }
+
+    pub(crate) async fn exec_internal(&self, input: ExecParams) -> Result<ExecResult, McpError> {
+        if self.state.security.mode == SecurityMode::Readonly {
+            return Err(tool_error("exec is disabled in readonly mode"));
+        }
+        if input.program.trim().is_empty() {
+            return Err(tool_error("exec program must not be empty"));
+        }
+        let working_dir = match input.cwd.as_deref() {
+            Some(dir) => resolve_path(&self.state.workspace, dir),
+            None => self.state.workspace.clone(),
+        };
+        let wait = Duration::from_secs(
+            input
+                .timeout_secs
+                .unwrap_or(DEFAULT_BASH_TIMEOUT_SECS)
+                .clamp(1, MAX_BASH_TIMEOUT_SECS),
+        );
+
+        let mut cmd = if let Some(sandbox) = self.state.sandbox.as_ref() {
+            let mut c = sandbox
+                .command_in(&input.program, &working_dir)
+                .map_err(|e| tool_error(format!("prepare sandbox exec: {e}")))?;
+            c.args(&input.args);
+            c
+        } else {
+            let mut c = tokio::process::Command::new(&input.program);
+            c.args(&input.args).current_dir(&working_dir);
+            c
+        };
+        for (k, v) in &input.env {
+            if k != "PC_SANDBOX_SPEC" {
+                cmd.env(k, v);
+            }
+        }
+        cmd.stdin(if input.stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| tool_error(format!("spawn {}: {e}", input.program)))?;
+
+        if let Some(stdin_text) = input.stdin
+            && let Some(mut stdin) = child.stdin.take()
+        {
+            let _ = stdin.write_all(stdin_text.as_bytes()).await;
+            drop(stdin);
+        }
+
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        let stdout_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(ref mut pipe) = stdout_pipe {
+                let _ = pipe.read_to_end(&mut buf).await;
+            }
+            buf
+        });
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(ref mut pipe) = stderr_pipe {
+                let _ = pipe.read_to_end(&mut buf).await;
+            }
+            buf
+        });
+
+        let (exit_code, timed_out) = match tokio::time::timeout(wait, child.wait()).await {
+            Ok(waited) => {
+                let status = waited.map_err(|e| tool_error(format!("wait for exec: {e}")))?;
+                (status.code(), false)
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                let code = child.wait().await.ok().and_then(|s| s.code());
+                (code, true)
+            }
+        };
+
+        let raw_stdout = stdout_task.await.unwrap_or_default();
+        let raw_stderr = stderr_task.await.unwrap_or_default();
+        let (stdout, out_trunc) = truncate_utf8_lossy(&raw_stdout, MAX_OUTPUT_BYTES);
+        let (stderr, err_trunc) = truncate_utf8_lossy(&raw_stderr, MAX_OUTPUT_BYTES);
+
+        Ok(ExecResult {
+            exit_code,
+            stdout,
+            stderr,
+            timed_out,
+            truncated: out_trunc || err_trunc,
         })
     }
 
@@ -926,6 +1043,19 @@ impl ServerHandler for PcMcp {
         context.cancelled().await;
         Ok(())
     }
+}
+
+fn truncate_utf8_lossy(bytes: &[u8], max_bytes: usize) -> (String, bool) {
+    let mut text = String::from_utf8_lossy(bytes).into_owned();
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let mut boundary = max_bytes;
+    while boundary > 0 && !text.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    text.truncate(boundary);
+    (text, true)
 }
 
 fn spawn_background_wait(
@@ -2183,6 +2313,46 @@ mod tests {
         assert_eq!(value.as_array().unwrap().len(), 1);
         assert_eq!(value[0]["name"], "demo");
         assert_eq!(value[0]["description"], "Demo server");
+
+        let _ = tokio::fs::remove_dir_all(workspace).await;
+    }
+
+    #[tokio::test]
+    async fn code_tool_exec_passes_raw_argv_and_stdin_without_shell_escaping() {
+        let workspace = std::env::temp_dir().join(format!("pc-exec-test-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&workspace)
+            .await
+            .expect("create workspace");
+
+        let mcp = PcMcp::new(image_test_state(&workspace));
+        let script = r#"
+            const weird = "$HOME `id` 'single' \"double\"";
+            const echoed = await tools.exec({
+                program: "/bin/echo",
+                args: ["-n", weird],
+            });
+            const piped = await tools.exec({
+                program: "/bin/cat",
+                stdin: "line1\n$NO_EXPAND\n",
+            });
+            return {
+                echoExit: echoed.exit_code,
+                echoOut: echoed.stdout,
+                catOut: piped.stdout,
+            };
+        "#;
+
+        let result = mcp
+            .code(Parameters(CodeParams {
+                script: script.to_string(),
+                timeout_secs: Some(10),
+            }))
+            .await
+            .expect("tools.exec should succeed");
+        let val = &result.structured_content.as_ref().unwrap()["value"];
+        assert_eq!(val["echoExit"], 0);
+        assert_eq!(val["echoOut"], "$HOME `id` 'single' \"double\"");
+        assert_eq!(val["catOut"], "line1\n$NO_EXPAND\n");
 
         let _ = tokio::fs::remove_dir_all(workspace).await;
     }

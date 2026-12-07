@@ -30,6 +30,7 @@ If the command is still running after `timeout_secs`, pc does **not** kill it. I
 - `await tools.write({ path, content })`
 - `await tools.edit({ path, edits })`
 - `await tools.bash({ command?, pid?, cwd?, timeout_secs?, kill? })`
+- `await tools.exec({ program, args?, cwd?, stdin?, env?, timeout_secs? })` (direct argv execution without shell escaping)
 - `await tools.mcp.servers()` / `list(server?)` / `describe(server, tool)` / `call(server, tool, args?)`
 
 This lets capable agents batch multi-file reads, edits, filtering, shell checks, and upstream MCP calls into a single tool call while keeping the five external tools fixed.
