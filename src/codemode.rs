@@ -50,6 +50,12 @@ globalThis.tools = Object.freeze({
     write: __wrap("write"),
     edit: __wrap("edit"),
     bash: __wrap("bash"),
+    mcp: Object.freeze({
+        servers: () => __wrap("mcp.servers")({}),
+        list: (server) => __wrap("mcp.list")(server ? { server } : {}),
+        describe: (server, tool) => __wrap("mcp.describe")({ server, tool }),
+        call: (server, tool, args = {}) => __wrap("mcp.call")({ server, tool, args }),
+    }),
 });
 "#;
 
@@ -280,6 +286,45 @@ async fn dispatch_tool(mcp: &PcMcp, name: &str, args_json: &str) -> String {
                 })
                 .map_err(|e| e.message.to_string()),
             Err(e) => Err(format!("invalid bash params: {e}")),
+        },
+        "mcp.servers" => Ok(mcp.mcp_servers_for_code().await),
+        "mcp.list" => match serde_json::from_str::<serde_json::Value>(args_json) {
+            Ok(val) => {
+                let server = val.get("server").and_then(serde_json::Value::as_str);
+                mcp.mcp_list_for_code(server)
+                    .await
+                    .map_err(|e| e.message.to_string())
+            }
+            Err(e) => Err(format!("invalid mcp.list params: {e}")),
+        },
+        "mcp.describe" => match serde_json::from_str::<serde_json::Value>(args_json) {
+            Ok(val) => {
+                let server = val.get("server").and_then(serde_json::Value::as_str);
+                let tool = val.get("tool").and_then(serde_json::Value::as_str);
+                match (server, tool) {
+                    (Some(s), Some(t)) => mcp
+                        .mcp_describe_for_code(s, t)
+                        .await
+                        .map_err(|e| e.message.to_string()),
+                    _ => Err("mcp.describe requires (server, tool)".to_string()),
+                }
+            }
+            Err(e) => Err(format!("invalid mcp.describe params: {e}")),
+        },
+        "mcp.call" => match serde_json::from_str::<serde_json::Value>(args_json) {
+            Ok(val) => {
+                let server = val.get("server").and_then(serde_json::Value::as_str);
+                let tool = val.get("tool").and_then(serde_json::Value::as_str);
+                let args = val.get("args").cloned().unwrap_or(serde_json::Value::Null);
+                match (server, tool) {
+                    (Some(s), Some(t)) => mcp
+                        .mcp_call_for_code(s, t, args)
+                        .await
+                        .map_err(|e| e.message.to_string()),
+                    _ => Err("mcp.call requires (server, tool, args?)".to_string()),
+                }
+            }
+            Err(e) => Err(format!("invalid mcp.call params: {e}")),
         },
         other => Err(format!("unknown tool: {other}")),
     };

@@ -25,11 +25,13 @@ use url::Url;
 
 mod codemode;
 mod config;
+mod mcp_hub;
 mod sandbox;
 mod service;
 mod tools;
 
 use config::{ConfigOverrides, PcConfig, SecurityConfig, SecurityMode};
+use mcp_hub::McpHub;
 use oauth::{OAuthConfig, OAuthState, RedirectPolicy, TokenPrefixes};
 use sandbox::SafeSandbox;
 use tools::{PcMcp, ProcessRegistry};
@@ -97,6 +99,7 @@ pub(crate) struct AppState {
     pub production: bool,
     pub task_log_retention: Duration,
     pub processes: ProcessRegistry,
+    pub mcp_hub: Arc<McpHub>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -136,6 +139,7 @@ async fn async_main() -> anyhow::Result<()> {
         allowed_redirect_hosts,
         task_log_retention_secs,
         security,
+        mcp_servers,
     } = config::load_or_create(
         &home,
         ConfigOverrides {
@@ -210,6 +214,7 @@ async fn async_main() -> anyhow::Result<()> {
         production,
         task_log_retention: Duration::from_secs(task_log_retention_secs),
         processes: ProcessRegistry::default(),
+        mcp_hub: Arc::new(McpHub::new(mcp_servers)),
     });
     tools::spawn_task_log_cleanup(state.clone());
 
@@ -234,18 +239,20 @@ async fn async_main() -> anyhow::Result<()> {
         .context("open OAuth database")?,
     );
 
-    if args.allowed_redirect_hosts.is_none() {
-        if let Err(error) = spawn_oauth_redirect_allowlist_watch(
-            home.clone(),
-            oauth_state.clone(),
-            state.production,
-        ) {
-            warn!(%error, "OAuth redirect allowlist hot reload unavailable; startup value remains active");
-        }
-    } else {
+    let reload_redirect_hosts = args.allowed_redirect_hosts.is_none();
+    if !reload_redirect_hosts {
         info!(
             "OAuth redirect allowlist hot reload disabled because PC_ALLOWED_REDIRECT_HOSTS/--allowed-redirect-hosts overrides config.yaml"
         );
+    }
+    if let Err(error) = spawn_config_watch(
+        home.clone(),
+        oauth_state.clone(),
+        state.mcp_hub.clone(),
+        state.production,
+        reload_redirect_hosts,
+    ) {
+        warn!(%error, "config.yaml hot reload unavailable; startup values remain active");
     }
 
     let mcp_config = mcp_http_config(state.public_url.as_deref())?;
@@ -385,16 +392,24 @@ fn is_trusted_proxy_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn extract_client_ip(peer_ip: Option<IpAddr>, xff: Option<&str>) -> String {
-    let trust_xff = peer_ip.is_some_and(is_trusted_proxy_ip);
-    if trust_xff
-        && let Some(forwarded) = xff
-        && let Some(ip) = forwarded
-            .rsplit(',')
-            .filter_map(|part| part.trim().parse::<IpAddr>().ok())
-            .next()
-    {
-        return ip.to_string();
+fn extract_client_ip(
+    peer_ip: Option<IpAddr>,
+    cf_ip: Option<&str>,
+    xff: Option<&str>,
+) -> String {
+    let trust_proxy = peer_ip.is_some_and(is_trusted_proxy_ip);
+    if trust_proxy {
+        if let Some(ip) = cf_ip.and_then(|v| v.trim().parse::<IpAddr>().ok()) {
+            return ip.to_string();
+        }
+        if let Some(ip) = xff.and_then(|forwarded| {
+            forwarded
+                .rsplit(',')
+                .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+                .next()
+        }) {
+            return ip.to_string();
+        }
     }
     peer_ip
         .map(|ip| ip.to_string())
@@ -408,16 +423,23 @@ async fn log_http_request(request: Request, next: Next) -> Response {
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(addr)| addr.ip());
+    let cf_ip_raw = request
+        .headers()
+        .get("cf-connecting-ip")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim().chars().take(64).collect::<String>())
+        .filter(|value| !value.is_empty());
     let xff_raw = request
         .headers()
         .get("x-forwarded-for")
         .and_then(|value| value.to_str().ok())
         .map(|value| value.trim().chars().take(128).collect::<String>())
         .filter(|value| !value.is_empty());
-    let client_ip = extract_client_ip(peer_ip, xff_raw.as_deref());
+    let client_ip = extract_client_ip(peer_ip, cf_ip_raw.as_deref(), xff_raw.as_deref());
     let peer = peer_ip
         .map(|ip| ip.to_string())
         .unwrap_or_else(|| "-".to_string());
+    let cf_ip = cf_ip_raw.as_deref().unwrap_or("-").to_string();
     let xff = xff_raw.as_deref().unwrap_or("-").to_string();
     let mcp_method = request
         .headers()
@@ -437,6 +459,7 @@ async fn log_http_request(request: Request, next: Next) -> Response {
         method = %method,
         path = %path,
         client_ip = %client_ip,
+        cf_ip = %cf_ip,
         peer_ip = %peer,
         xff = %xff,
         mcp_method = %mcp_method,
@@ -448,6 +471,7 @@ async fn log_http_request(request: Request, next: Next) -> Response {
         method = %method,
         path = %path,
         client_ip = %client_ip,
+        cf_ip = %cf_ip,
         peer_ip = %peer,
         xff = %xff,
         mcp_method = %mcp_method,
@@ -478,10 +502,12 @@ fn config_event_requires_reload(kind: &EventKind) -> bool {
     )
 }
 
-fn spawn_oauth_redirect_allowlist_watch(
+fn spawn_config_watch(
     home: PathBuf,
     oauth_state: Arc<OAuthState>,
+    mcp_hub: Arc<McpHub>,
     production: bool,
+    reload_redirect_hosts: bool,
 ) -> anyhow::Result<()> {
     let config_path = home.join("config.yaml");
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
@@ -511,28 +537,32 @@ fn spawn_oauth_redirect_allowlist_watch(
 
             match config::load_existing(&home).await {
                 Ok(config) => {
-                    let allowed_hosts = normalize_hosts(config.allowed_redirect_hosts);
-                    if production && allowed_hosts.is_empty() {
-                        warn!(
+                    mcp_hub.reload(config.mcp_servers).await;
+
+                    if reload_redirect_hosts {
+                        let allowed_hosts = normalize_hosts(config.allowed_redirect_hosts);
+                        if production && allowed_hosts.is_empty() {
+                            warn!(
+                                path = %config_path.display(),
+                                "refusing to hot-reload an empty OAuth redirect allowlist in production"
+                            );
+                            continue;
+                        }
+                        oauth_state.set_redirect_policy(RedirectPolicy::Restricted {
+                            production,
+                            allowed_hosts: allowed_hosts.clone(),
+                        });
+                        info!(
                             path = %config_path.display(),
-                            "refusing to hot-reload an empty OAuth redirect allowlist in production"
+                            allowed_redirect_hosts = ?allowed_hosts,
+                            "OAuth redirect allowlist reloaded"
                         );
-                        continue;
                     }
-                    oauth_state.set_redirect_policy(RedirectPolicy::Restricted {
-                        production,
-                        allowed_hosts: allowed_hosts.clone(),
-                    });
-                    info!(
-                        path = %config_path.display(),
-                        allowed_redirect_hosts = ?allowed_hosts,
-                        "OAuth redirect allowlist reloaded"
-                    );
                 }
                 Err(error) => warn!(
                     path = %config_path.display(),
                     %error,
-                    "reload config.yaml failed; keeping previous OAuth redirect allowlist"
+                    "reload config.yaml failed; keeping previous settings"
                 ),
             }
         }
@@ -614,18 +644,22 @@ mod tests {
         let public: IpAddr = "203.0.113.5".parse().unwrap();
 
         assert_eq!(
-            extract_client_ip(Some(loopback), Some("1.2.3.4, 198.51.100.9")),
+            extract_client_ip(Some(lan), Some("198.51.100.42"), Some("172.69.221.208")),
+            "198.51.100.42"
+        );
+        assert_eq!(
+            extract_client_ip(Some(loopback), None, Some("1.2.3.4, 198.51.100.9")),
             "198.51.100.9"
         );
         assert_eq!(
-            extract_client_ip(Some(lan), Some("198.51.100.7")),
+            extract_client_ip(Some(lan), None, Some("198.51.100.7")),
             "198.51.100.7"
         );
         assert_eq!(
-            extract_client_ip(Some(public), Some("1.2.3.4")),
+            extract_client_ip(Some(public), Some("1.2.3.4"), Some("5.6.7.8")),
             "203.0.113.5"
         );
-        assert_eq!(extract_client_ip(Some(loopback), None), "127.0.0.1");
+        assert_eq!(extract_client_ip(Some(loopback), None, None), "127.0.0.1");
     }
 
     #[test]
@@ -660,6 +694,7 @@ mod tests {
             production: false,
             task_log_retention: Duration::from_secs(2 * 60 * 60),
             processes: ProcessRegistry::default(),
+            mcp_hub: Arc::new(McpHub::default()),
         });
         let service_state = state.clone();
         let service = StreamableHttpService::new(

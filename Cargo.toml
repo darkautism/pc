@@ -13,7 +13,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 notify = "8"
 clap = { version = "4", features = ["derive", "env"] }
 oauth = { git = "https://github.com/darkautism/oauth.git", rev = "6d82a7e5b3f35638de814e8f8c2755bb73de4e89" }
-rmcp = { version = "3.4", features = ["server", "transport-streamable-http-server"] }
+rmcp = { version = "3.4", features = ["server", "client", "transport-child-process", "transport-streamable-http-server", "transport-streamable-http-client-reqwest", "reqwest"] }
 rquickjs = { version = "0.15", features = ["futures"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

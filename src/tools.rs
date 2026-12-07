@@ -410,7 +410,7 @@ impl PcMcp {
     #[tool(
         name = "code",
         title = "Run JS codemode script",
-        description = "Run async JS in QuickJS sandbox with tools.read/write/edit/bash and console.log to batch multi-step work in one call. timeout_secs: default 30, max 60.",
+        description = "Run async JS in QuickJS sandbox with tools.read/write/edit/bash, tools.mcp (servers/list/describe/call), and console.log to batch multi-step work in one call. timeout_secs: default 30, max 60.",
         output_schema = rmcp::handler::server::tool::schema_for_type::<CodeResult>(),
         annotations(
             read_only_hint = false,
@@ -426,6 +426,44 @@ impl PcMcp {
         let execution =
             crate::codemode::run_script(self.clone(), &input.script, input.timeout_secs).await?;
         code_result(execution.value, execution.logs)
+    }
+
+    pub(crate) async fn mcp_servers_for_code(&self) -> serde_json::Value {
+        self.state.mcp_hub.servers_json().await
+    }
+
+    pub(crate) async fn mcp_list_for_code(
+        &self,
+        server: Option<&str>,
+    ) -> Result<serde_json::Value, McpError> {
+        self.state.mcp_hub.list_tools(server).await
+    }
+
+    pub(crate) async fn mcp_describe_for_code(
+        &self,
+        server: &str,
+        tool: &str,
+    ) -> Result<serde_json::Value, McpError> {
+        self.state.mcp_hub.describe_tool(server, tool).await
+    }
+
+    pub(crate) async fn mcp_call_for_code(
+        &self,
+        server: &str,
+        tool: &str,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        let image_dir = task_log_dir(&self.state);
+        self.state
+            .mcp_hub
+            .call_tool(
+                server,
+                tool,
+                args,
+                self.state.security.mode == SecurityMode::Readonly,
+                &image_dir,
+            )
+            .await
     }
 
     pub(crate) async fn read_for_code(
@@ -838,7 +876,31 @@ impl ServerHandler for PcMcp {
         let modern = context
             .protocol_version()
             .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28);
-        let mut result = ListToolsResult::with_all_items(self.tool_router.list_all());
+        let mut tools = self.tool_router.list_all();
+        let upstream = self.state.mcp_hub.enabled_servers().await;
+        if !upstream.is_empty()
+            && let Some(code_tool) = tools.iter_mut().find(|t| t.name.as_ref() == "code")
+        {
+            let names: Vec<String> = upstream
+                .into_iter()
+                .map(|(name, desc)| match desc {
+                    Some(d) if !d.trim().is_empty() => format!("{name} ({})", d.trim()),
+                    _ => name,
+                })
+                .collect();
+            let base = code_tool.description.as_deref().unwrap_or_default();
+            let mut appended = format!("{base} Upstream MCPs: {}.", names.join(", "));
+            if appended.len() > 700 {
+                let mut boundary = 697;
+                while boundary > 0 && !appended.is_char_boundary(boundary) {
+                    boundary -= 1;
+                }
+                appended.truncate(boundary);
+                appended.push_str("...");
+            }
+            code_tool.description = Some(Cow::Owned(appended));
+        }
+        let mut result = ListToolsResult::with_all_items(tools);
 
         if modern {
             result.ttl_ms = Some(0);
@@ -1446,6 +1508,7 @@ mod tests {
             production: false,
             task_log_retention: Duration::from_secs(2 * 60 * 60),
             processes: ProcessRegistry::default(),
+            mcp_hub: Arc::new(crate::mcp_hub::McpHub::default()),
         })
     }
 
@@ -1722,6 +1785,7 @@ mod tests {
             production: false,
             task_log_retention: Duration::from_secs(2 * 60 * 60),
             processes: ProcessRegistry::default(),
+            mcp_hub: Arc::new(crate::mcp_hub::McpHub::default()),
         });
         let mcp = PcMcp::new(state.clone());
 
@@ -1881,6 +1945,7 @@ mod tests {
             production: false,
             task_log_retention: Duration::from_secs(2 * 60 * 60),
             processes: ProcessRegistry::default(),
+            mcp_hub: Arc::new(crate::mcp_hub::McpHub::default()),
         });
         let mcp = PcMcp::new(state);
         let script = r#"
@@ -2054,6 +2119,70 @@ mod tests {
             killed.structured_content.as_ref().unwrap()["status"],
             "exited"
         );
+
+        let _ = tokio::fs::remove_dir_all(workspace).await;
+    }
+
+    #[tokio::test]
+    async fn code_tool_lists_configured_upstream_mcp_servers() {
+        let workspace = std::env::temp_dir().join(format!("pc-mcp-hub-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&workspace)
+            .await
+            .expect("create workspace");
+
+        let mut servers = std::collections::BTreeMap::new();
+        servers.insert(
+            "demo".to_string(),
+            crate::config::McpServerConfig {
+                enabled: true,
+                description: Some("Demo server".to_string()),
+                command: Some("echo".to_string()),
+                args: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                cwd: None,
+                url: None,
+                headers: std::collections::BTreeMap::new(),
+            },
+        );
+        servers.insert(
+            "off".to_string(),
+            crate::config::McpServerConfig {
+                enabled: false,
+                description: None,
+                command: Some("echo".to_string()),
+                args: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                cwd: None,
+                url: None,
+                headers: std::collections::BTreeMap::new(),
+            },
+        );
+
+        let state = Arc::new(AppState {
+            public_url: None,
+            oauth_password: None,
+            workspace: workspace.clone(),
+            security: crate::config::SecurityConfig::default(),
+            sandbox: None,
+            allowed_redirect_hosts: Vec::new(),
+            production: false,
+            task_log_retention: Duration::from_secs(2 * 60 * 60),
+            processes: ProcessRegistry::default(),
+            mcp_hub: Arc::new(crate::mcp_hub::McpHub::new(servers)),
+        });
+        let mcp = PcMcp::new(state);
+
+        let result = mcp
+            .code(Parameters(CodeParams {
+                script: "return await tools.mcp.servers();".to_string(),
+                timeout_secs: Some(5),
+            }))
+            .await
+            .expect("list upstream mcp servers inside code");
+        let value = &result.structured_content.as_ref().unwrap()["value"];
+        assert_eq!(value.as_array().unwrap().len(), 1);
+        assert_eq!(value[0]["name"], "demo");
+        assert_eq!(value[0]["description"], "Demo server");
 
         let _ = tokio::fs::remove_dir_all(workspace).await;
     }

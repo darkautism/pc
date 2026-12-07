@@ -26,12 +26,31 @@ If the command is still running after `timeout_secs`, pc does **not** kill it. I
 
 `code({ script, timeout_secs? })` executes an async JavaScript body inside an embedded QuickJS sandbox (64 MiB memory limit; default timeout `30`s, max `60`s). The sandbox has no direct Node, filesystem, or network APIs—instead it exposes `console.log`/`info`/`warn`/`error` and a `tools` object backed by pc's own security-checked tools:
 
-- `await tools.read({ path, offset?, limit? })`
+- `await tools.read({ path, offset?, limit?, tail?, line_numbers? })`
 - `await tools.write({ path, content })`
 - `await tools.edit({ path, edits })`
-- `await tools.bash({ command?, pid?, timeout_secs? })`
+- `await tools.bash({ command?, pid?, cwd?, timeout_secs?, kill? })`
+- `await tools.mcp.servers()` / `list(server?)` / `describe(server, tool)` / `call(server, tool, args?)`
 
-This lets capable agents batch multi-file reads, edits, filtering, and shell checks into a single tool call while keeping the four direct tools available.
+This lets capable agents batch multi-file reads, edits, filtering, shell checks, and upstream MCP calls into a single tool call while keeping the five external tools fixed.
+
+### Upstream MCP servers (`mcp_servers`)
+
+You can attach any number of `stdio` or Streamable HTTP MCP servers in `~/.config/pc/config.yaml` (hot-reloaded on save). They are never added to pc's external tool list; instead, their names are appended to `code`'s description and accessed lazily via `tools.mcp.*`:
+
+```yaml
+mcp_servers:
+  my_stdio_mcp:
+    description: "Optional short hint"
+    command: "/path/to/mcp-server"
+    args: ["--stdio"]
+    env:
+      API_KEY: "secret"
+  my_http_mcp:
+    url: "https://mcp.example.com/mcp"
+    headers:
+      Authorization: "Bearer token"
+```
 
 `bash` is a non-interactive shell tool: it uses Bash on Unix and `cmd.exe` on Windows. Pipes and redirection follow the native shell; PTY/curses programs and interactive REPLs are not supported.
 

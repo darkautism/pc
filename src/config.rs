@@ -1,9 +1,36 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use anyhow::Context;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -15,6 +42,8 @@ pub struct PcConfig {
     pub allowed_redirect_hosts: Vec<String>,
     pub task_log_retention_secs: u64,
     pub security: SecurityConfig,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp_servers: BTreeMap<String, McpServerConfig>,
 }
 
 impl Default for PcConfig {
@@ -27,6 +56,7 @@ impl Default for PcConfig {
             allowed_redirect_hosts: Vec::new(),
             task_log_retention_secs: 2 * 60 * 60,
             security: SecurityConfig::default(),
+            mcp_servers: BTreeMap::new(),
         }
     }
 }
@@ -223,6 +253,44 @@ mod tests {
         let password = generate_oauth_password();
         assert_eq!(password.len(), 64);
         assert!(password.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn parses_stdio_and_http_mcp_servers() {
+        let raw = r#"
+workspace: /tmp
+mcp_servers:
+  rex:
+    description: "Rex terminal multiplexer"
+    command: "/usr/local/bin/rex-mcp"
+    args: ["--stdio"]
+    env:
+      FOO: "bar"
+  docs:
+    url: "https://mcp.example.com/mcp"
+    headers:
+      Authorization: "Bearer secret"
+  disabled_one:
+    enabled: false
+    command: "echo"
+"#;
+        let config: PcConfig = serde_yaml::from_str(raw).expect("parse mcp_servers");
+        assert_eq!(config.mcp_servers.len(), 3);
+        let rex = &config.mcp_servers["rex"];
+        assert!(rex.enabled);
+        assert_eq!(rex.command.as_deref(), Some("/usr/local/bin/rex-mcp"));
+        assert_eq!(rex.args, vec!["--stdio"]);
+        assert_eq!(rex.env.get("FOO").map(String::as_str), Some("bar"));
+
+        let docs = &config.mcp_servers["docs"];
+        assert!(docs.enabled);
+        assert_eq!(docs.url.as_deref(), Some("https://mcp.example.com/mcp"));
+        assert_eq!(
+            docs.headers.get("Authorization").map(String::as_str),
+            Some("Bearer secret")
+        );
+
+        assert!(!config.mcp_servers["disabled_one"].enabled);
     }
 }
 
